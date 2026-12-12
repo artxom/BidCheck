@@ -2,10 +2,10 @@
 
 > **文档定位**：本文件为项目的**权威工程交接基准（Single Source of Truth）**。依据项目维护铁律，**每次阶段性开发或优化执行完毕后，必须通过全部自动化测试、同步更新本交接文档的架构说明与第八章《里程碑交接台账》，并提交同步至 GitHub 远端仓库。**
 
-- **当前版本**：`v0.6.0`
+- **当前版本**：`v0.7.0`
 - **主干分支**：`main`
 - **远端仓库**：`https://github.com/artxom/BidCheck.git`
-- **技术栈**：Python 3.11+ / FastAPI / SQLite (WAL) / lxml / PyMuPDF / AsyncOpenAI + React 19 / TypeScript / Vite 6 / Tailwind CSS v4 + PyInstaller (`--onedir`) & GitHub Actions Windows CI
+- **技术栈**：Python 3.11+ / FastAPI / SQLite (WAL) / lxml / PyMuPDF / AsyncOpenAI + React 19 / TypeScript / Vite 6 / Tailwind CSS v4 + PyInstaller (`--onedir`) + Inno Setup 6 (`BidGuard-Setup-x64.exe`) & GitHub Actions Windows CI
 
 ---
 
@@ -57,11 +57,11 @@
 
 | 路径 | 核心职责 |
 | :--- | :--- |
-| `launcher.py` | 独立桌面启动器：Windows 无控制台流重定向、`find_available_port` 端口探测、Edge `--app=` 独立窗口与 `tkinter` 控制窗、CI `--self-test` 冒烟验证 |
-| `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health`）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
-| `backend/config.py` | `resolve_runtime_paths` 源码/PyInstaller `_MEIPASS` 冻结双模式路径解析、8 家主流模型供应商预设、参考单价目录（`MODEL_PRICING_RULES`）、视觉能力推断（`infer_vision_capability`）与四角色定义 |
-| `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`ChecklistItem`、`TelemetrySnapshot` 含 `estimated_plan_cost`、`InspectionReport`、`ProjectDetail`） |
-| `backend/db.py` | SQLite WAL 连接池锁管理、项目 CRUD、检查项断点持久化、会话历史与 `token_ledger` 聚合统计 |
+| `launcher.py` | 独立桌面启动器：Windows 无控制台流重定向、SSL `certifi` 兜底、`runtime.json` 单实例复用、Edge/Chrome `--app=` 独立窗口与带图标 `tkinter` 控制窗、CI `--self-test`（含首启配置门禁与 JPEG/WebP/PDF/DOCX 冒烟） |
+| `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health` 含 `configured` 状态）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
+| `backend/config.py` | `resolve_runtime_paths` 源码/PyInstaller `_MEIPASS`/安装版 `.installed` 多模式路径解析、8 家主流模型供应商预设、参考单价目录（`MODEL_PRICING_RULES`）、视觉能力推断（`infer_vision_capability`）与四角色定义 |
+| `backend/schemas.py` | Pydantic 核心契约（`AppSettings` 含 `setup_completed`、`SetupStatus`、`ChecklistItem`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`） |
+| `backend/db.py` | SQLite WAL 连接池锁管理、强制配置就绪校验（`evaluate_setup_status` 与旧库平滑迁移）、项目 CRUD、检查项断点持久化、会话历史与 `token_ledger` 聚合统计 |
 | `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/`<a:blip>` 图片引用，章节树状态机保护（防普通 `附件：` 或标段子标题越权弹出章节点），结合目录 `PAGEREF` 锚定页码并懒转码压缩 JPEG |
 | `backend/parsers/pdf_parser.py` | 基于 PyMuPDF (`fitz`) 的 PDF 书签大纲/字号启发式分章（同步应用章级与标段层级保护）、文本表格提取与内嵌图按需转码 |
 | `backend/parsers/indexer.py` | 封面/标段元数据提取、6 类零 Token 确定性红线扫描器、合同过滤瘦身与全书紧凑骨架目录（`build_response_outline_summary`）、AST 版本化缓存 |
@@ -73,8 +73,8 @@
 | `backend/exporters/html_exporter.py` | 真同源 React + Tailwind v4 单文件交互式静态 HTML 报告导出器：内联编译产物与 `#bidguard-report-snapshot` JSON、`source_key` 去重并发 WebP 转码缓存、路径脱敏与防脚本注入转义 |
 | `backend/exporters/docx_exporter.py` | 使用 `python-docx` 生成正式排版 Word 核查报告（保留接口向后兼容） |
 | `backend/exporters/xlsx_exporter.py` | 使用 `openpyxl` 生成双 Sheet Excel 整改销项表（保留接口向后兼容） |
-| `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf`）与本地一键打 `BidGuard-Windows-x64.zip` |
-| `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → 自动发布 `BidGuard-Windows-x64.zip` 至 GitHub Release |
+| `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf` / `PIL` WebP / VC++ 运行库 DLL）、`packaging/bidguard.iss`（Inno Setup 单文件中文安装程序）与一键构建 `BidGuard-Setup-x64.exe` + `BidGuard-Windows-x64.zip` |
+| `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → Inno Setup 编译 → 自动发布 `BidGuard-Setup-x64.exe` 与 `BidGuard-Windows-x64.zip` 至 GitHub Release |
 | `backend/routers/*.py` | `projects.py`（8MB 流式上传、样本挂载、章节/图片预览）、`chat_stream.py`（对话、运行、SSE）、`reports.py`（导出）、`settings.py`（配置与连通性测试） |
 
 ### 2.3 前端代码模块清单
@@ -93,7 +93,10 @@
 | `frontend/src/components/LiveRunView.tsx` | 实况视图：可折叠形式预警卡片、五大维度分组清单、自定义 macOS 复选框（只读快照态自动锁定）与实时核查状态 |
 | `frontend/src/components/ReportView.tsx` | 报告视图：封标结论与就绪度评分卡、四宫格统计、完整优先整改项、多维筛选胶囊与整改建议 |
 | `frontend/src/components/EvidenceView.tsx` | 原文视图：条款对照卡（含视觉核验与整改建议）、章节快速跳转、原文段落、支持展开 `>35` 行长表格、扫描件画廊与全屏灯箱（支持 `Esc` 关闭） |
-| `frontend/src/components/SettingsModal.tsx` | 设置面板：供应商密钥、`/models` API 实时模型列表拉取与可搜索选择器、四角色模型/并发/自动单价联动、底部外观三态切换器 |
+| `frontend/src/utils/setupHelpers.ts` | 前端配置完整性校验与智能模型推荐辅助模块（验证 Base URL / API Key / 四角色绑定、自动对齐供应商与模型） |
+| `frontend/src/components/ModelPicker.tsx` | 共享可搜索 macOS 模型下拉选择器（支持实时 `/models` 列表、预设常用模型兜底、手动输入模型 ID、`VL` 标识与单价联动） |
+| `frontend/src/components/SetupGate.tsx` | 强制首次初始化配置门禁：两步式原生向导（第一步「配置 API」→ 第二步「选择模型」），未完成前严禁进入主工作台，支持浅色/深色/自动外观 |
+| `frontend/src/components/SettingsModal.tsx` | 设置面板：供应商密钥、共享 `ModelPicker`、四角色模型/并发/自动单价联动、保存后配置失效自动重新锁回配置门禁、底部外观三态切换器 |
 
 ---
 
@@ -134,7 +137,8 @@
 | `GET` | `/api/projects/{id}/media/{media_id}` | 按需转码并返回章节内嵌扫描件 JPEG |
 | `GET` | `/api/projects/{id}/export/html` | 导出真同源单文件交互式静态 HTML 报告（内嵌前端产物、全书章节表格与 WebP 扫描件） |
 | `GET` | `/api/projects/{id}/export/docx` \| `/xlsx` | 导出 Word 核查报告 / Excel 整改销项表（向后兼容接口） |
-| `GET / PUT` | `/api/settings` | 读取 / 保存供应商密钥与四角色路由配置 |
+| `GET / PUT` | `/api/settings` | 读取 / 保存供应商密钥与四角色路由配置（附带 `setup_status` 就绪态） |
+| `POST` | `/api/settings/complete` | 严格校验并激活首次初始化配置（缺少有效 API 或必填角色模型时返回 `400`） |
 | `POST` | `/api/settings/models` | 调用供应商 OpenAI 兼容 `/models` 接口动态拉取可用模型清单、视觉能力标识与参考单价 |
 | `POST` | `/api/settings/test` \| `/clear-cache` | 测试模型连通性 / 清理图片与导出缓存 |
 
@@ -167,18 +171,23 @@ cd frontend && npm run dev
 .venv/bin/pytest -v
 ```
 
-### 4.4 Windows 免 Python 独立打包与 GitHub 自动发版（`v0.5.0`）
-1. **运行时双路径契约（`backend/config.py`）**：
+### 4.4 Windows 零依赖独立打包与 GitHub 自动发版（`v0.5.0` → `v0.7.0`）
+1. **运行时多模式路径契约（`backend/config.py`）**：
    - **只读静态资产（`FRONTEND_DIST_DIR`）**：冻结态（`sys.frozen`）下解析自 `sys._MEIPASS/frontend/dist`；
-   - **可写业务数据（`DATA_DIR`）**：优先使用可执行文件同级的 `data/`（便携绿色存储，升级保留 `data/` 即可保留全部项目与设置），若目录只读（如安装在 `Program Files`）自动回退至 `%LOCALAPPDATA%\BidGuard\data`（亦支持 `BIDGUARD_DATA_DIR` 覆盖）。
-2. **本地 Windows 打包命令**：
+   - **可写业务数据（`DATA_DIR`）**：
+     - **安装版（含 `.installed` 标记）**：持久化存储于 `%LOCALAPPDATA%\BidGuard\data`，覆盖安装或版本升级绝不丢失历史项目与配置；
+     - **绿色便携版（无 `.installed` 标记）**：优先使用可执行文件同级 `data/`，若目录只读（如 `Program Files`）自动回退至 `%LOCALAPPDATA%\BidGuard\data`（亦支持 `BIDGUARD_DATA_DIR` 覆盖）。
+2. **本地 Windows 一键打包命令**：
    ```powershell
    pip install -e ".[dev,packaging]"
    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1
    ```
-   产出位于 `release/BidGuard-Windows-x64.zip`（与 `.sha256`），打包前会自动启动编译完成的 `dist/BidGuard/BidGuard.exe --self-test` 验证 SPA 托管、核心 API 及 Word/PDF/Excel 依赖库。
+   产出位于 `release/`：
+   - **`BidGuard-Setup-x64.exe`**（单文件中文图形安装程序，Inno Setup 6 构建，免管理员权限、创建桌面快捷方式、内置完整运行环境含 VC++ DLL / Pillow WebP / PyMuPDF / certifi）；
+   - **`BidGuard-Windows-x64.zip`**（绿色免安装便携压缩包，解压即双击 `BidGuard.exe` 启动）；
+   - 打包前自动运行 `dist/BidGuard/BidGuard.exe --self-test`，冒烟校验 SPA、强制首启 API/模型配置门禁、WebP/JPEG/PDF/DOCX/certifi 与 `tkinter`。
 3. **GitHub Actions 自动发版（`.github/workflows/release.yml`）**：
-   - 推送任意 `v*` 标签（如 `git tag -a v0.5.0 -m "Release v0.5.0" && git push origin v0.5.0`）、在 GitHub 网页端发布 Release，或手动触发 `workflow_dispatch`（填入 `release_tag`），均会在 `windows-latest` 上完成全量编译测试并将 `BidGuard-Windows-x64.zip`（含 SHA256）自动附加到对应的 GitHub Release。
+   - 推送任意 `v*` 标签（如 `git tag -a v0.7.0 -m "Release v0.7.0" && git push origin v0.7.0`）、在 GitHub 网页端发布 Release，或手动触发 `workflow_dispatch`，均会在 `windows-latest` 上完成全量编译测试并将 `BidGuard-Setup-x64.exe`、`BidGuard-Windows-x64.zip` 及各自 `.sha256` 校验文件自动发布至 GitHub Release。
 
 ---
 
@@ -251,6 +260,34 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 7 — `v0.7.0`（2026-12-12）
+- **阶段目标**：交付**真正零环境依赖的 Windows 独立可执行软件**（提供单文件图形安装版 `BidGuard-Setup-x64.exe` 与绿色便携版 `BidGuard-Windows-x64.zip` 双形态），并实现**强制首启大模型 API 与角色模型选择配置门禁**——打开软件后必须填写自己的大模型 API 并完成各角色模型选择配置，方能解锁进入主工作台。
+- **核心变更内容**：
+  1. **后端配置门禁与契约加固（`backend/schemas.py` / `backend/db.py` / `backend/routers/settings.py` / `backend/llm/gateway.py` / `backend/main.py` / `backend/routers/chat_stream.py`）**：
+     - 在 `AppSettings` 新增 `setup_completed` 字段并新增 `SetupStatus` 模型与 `evaluate_setup_status` 权威校验器：强制要求至少一家启用供应商具备合法 `http(s)://` Base URL 与非空 API Key，且 `master`、`text_worker`、`report_assembler`（以及启用状态下的 `vision_worker`）全部绑定有效供应商与非空模型；
+     - 冻结桌面态（`IS_FROZEN`）禁止静默读取宿主环境变量密钥，确保全新安装 100% 由用户显式填写自身 API；旧版 `v0.6.0` 已配置数据库自动平滑迁移；
+     - 新增 `POST /api/settings/complete` 严格激活接口（未完善配置一律返回 `400`），`PUT /api/settings` 自动同步 `setup_status`（清空密钥或移除必填模型立即失效重新上锁），`/api/health` 返回 `configured` 状态；加固 `LLMGateway.resolve_role` 校验 `base_url` 与 `model`。
+  2. **原生两步式强制初始化向导与重锁闭环（`frontend/src/components/SetupGate.tsx` / `ModelPicker.tsx` / `utils/setupHelpers.ts` / `SettingsModal.tsx` / `App.tsx`）**：
+     - 首屏先查询 `/api/settings`（离线静态 HTML 报告快照模式不受影响），在 `setup_status.is_configured !== true` 时完全阻塞工作台渲染与快捷键，仅展示不可跳过的全屏两步配置门禁：第一步「配置 API」（8 家主流供应商预设 + 自定义兼容网关 + 实时 `/models` 模型同步 + 连通性测试）→ 第二步「选择模型」（四角色路由状态徽标、自动映射至已配密钥供应商、按推荐填充 / 主控同步至文本报告、视觉角色可选开关与缺模型防误解锁保护）；
+     - 抽离共享 `ModelPicker`（支持实时 `/models` 搜索、常用预设模型兜底与手动输入模型 ID）；若用户后续在设置面板清空密钥或破坏必填模型，保存后立即自动重新锁回配置门禁；新增内联 SVG 图标消除 `/favicon.ico` 404。
+  3. **Windows 零依赖打包与单文件安装程序升级（`launcher.py` / `packaging/bidguard.spec` / `packaging/bidguard.iss` / `scripts/build_windows.ps1` / `.github/workflows/release.yml`）**：
+     - `packaging/bidguard.spec` 新增 `collect_all("PIL")`（确保 WebP/JPEG 编码器原生库完整打入）、显式捆绑 `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll`（无 VC++ 运行库的裸机 Windows 亦可直接运行）以及 `bidguard.ico` 与 `tkinter`；
+     - 新增 Inno Setup 6 中文图形安装脚本 `packaging/bidguard.iss`，生成免管理员权限的单文件安装程序 `BidGuard-Setup-x64.exe`，通过 `.installed` 标记将用户数据持久化至 `%LOCALAPPDATA%\BidGuard\data`；
+     - 升级 `launcher.py`：新增 `certifi` SSL 证书兜底、`runtime.json` 跨端口单实例窗口复用、Edge → Chrome `--app=` → 默认浏览器三层降级、控制窗嵌入 `.ico` 图标与配置就绪态提示，并将 `--self-test` 升级为同时校验首启门禁 400/200 闭环及 JPEG/WebP/PDF/DOCX/certifi/tkinter；
+     - 同步升级 `APP_VERSION` 与 `pyproject.toml` 至 `0.7.0`，`.gitignore` 新增 `BidGuard-*.exe`。
+- **涉及主要文件**：
+  - 新增：`frontend/src/components/SetupGate.tsx`、`frontend/src/components/ModelPicker.tsx`、`frontend/src/utils/setupHelpers.ts`、`packaging/bidguard.iss`
+  - 修改：`backend/config.py`、`backend/schemas.py`、`backend/db.py`、`backend/llm/gateway.py`、`backend/main.py`、`backend/routers/settings.py`、`backend/routers/projects.py`、`backend/routers/chat_stream.py`、`backend/exporters/html_exporter.py`、`frontend/index.html`、`frontend/src/types.ts`、`frontend/src/api.ts`、`frontend/src/App.tsx`、`frontend/src/components/SettingsModal.tsx`、`launcher.py`、`packaging/bidguard.spec`、`scripts/build_windows.ps1`、`.github/workflows/release.yml`、`pyproject.toml`、`.gitignore`、`tests/test_ui_and_handover.py`、`README.md`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npm run build)` 类型检查与 Vite 单文件构建零报错通过
+  - `.venv/bin/pytest -v` 12 项全量自动化测试通过（含强制首启门禁 400/200/重锁/旧库迁移、`resolve_runtime_paths` 安装态与便携态、`launcher.py --self-test` 完整冒烟）
+  - Headless Microsoft Edge CDP 实测全新空库启动拦截、`1440×900` / `1024×768` / `900×700` 浅色与深色模式零溢出、Step 1→Step 2→禁用可选视觉→解锁进入工作台→刷新保持→清空密钥即时重锁全链路通过
+  - GitHub Actions `windows-latest` 原生编译、全量 `pytest`、`BidGuard.exe --self-test` 冒烟，自动构建并发布 `BidGuard-Setup-x64.exe` 与 `BidGuard-Windows-x64.zip` 至 `v0.7.0` Release
+- **已知边界与下一阶段建议**：
+  - Windows 安装程序与便携可执行文件未购买商业 Authenticode 代码签名证书，首次在部分 Windows 终端运行若触发 Microsoft Defender SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+
+---
 
 ### Milestone 6 — `v0.6.0`（2026-11-16）
 - **阶段目标**：将报告导出升级为与工作台像素级同源的**单文件静态交互式 HTML 报告**，使报告审阅者双击 `.html` 文件即可在浏览器离线完整交互查看报告结论、实况清单、全部章节原文、长表格及扫描件大图。

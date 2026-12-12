@@ -60,6 +60,17 @@ class RoleRouteConfig(BaseModel):
 class AppSettings(BaseModel):
     providers: list[ProviderConfig] = Field(default_factory=list)
     routes: dict[str, RoleRouteConfig] = Field(default_factory=dict)
+    setup_completed: bool = False
+
+
+class SetupStatus(BaseModel):
+    is_configured: bool = False
+    has_api_key: bool = False
+    models_configured: bool = False
+    setup_completed: bool = False
+    configured_provider_ids: list[str] = Field(default_factory=list)
+    missing_roles: list[str] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
 
 
 class MatchedSectionRef(BaseModel):

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-APP_VERSION: str = "0.6.0"
+APP_VERSION: str = "0.7.0"
 USD_TO_CNY_RATE: float = 7.25
 
 NON_CHAT_MODEL_RE = re.compile(
@@ -134,16 +134,21 @@ def resolve_runtime_paths(
     if env_data_dir:
         data_dir = Path(env_data_dir)
     elif frozen:
-        candidate = base_dir / "data"
-        if candidate.exists():
-            writable = _is_dir_writable(candidate)
-        else:
-            writable = _is_dir_writable(base_dir)
-        if writable:
-            data_dir = candidate
-        else:
+        installed_marker = base_dir / ".installed"
+        if installed_marker.exists():
             local_base = Path(env_map.get("LOCALAPPDATA") or Path.home())
             data_dir = local_base / "BidGuard" / "data"
+        else:
+            candidate = base_dir / "data"
+            if candidate.exists():
+                writable = _is_dir_writable(candidate)
+            else:
+                writable = _is_dir_writable(base_dir)
+            if writable:
+                data_dir = candidate
+            else:
+                local_base = Path(env_map.get("LOCALAPPDATA") or Path.home())
+                data_dir = local_base / "BidGuard" / "data"
     else:
         data_dir = base_dir / "data"
 

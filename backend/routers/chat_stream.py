@@ -18,7 +18,7 @@ from backend.agents.master_agent import (
     launch_background_plan,
 )
 from backend.db import append_message, get_project
-from backend.llm.gateway import EVENT_BUS
+from backend.llm.gateway import EVENT_BUS, LLM_GATEWAY
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["chat & stream"])
 
@@ -69,6 +69,8 @@ async def api_trigger_plan(project_id: str, req: PlanRequest) -> dict[str, Any]:
     if not proj.tender_doc or not proj.response_doc:
         raise HTTPException(status_code=400, detail="请先挂载《官方招标文件》与《我方响应文件》")
     if req.async_run:
+        if not LLM_GATEWAY.has_configured_key("master"):
+            raise HTTPException(status_code=400, detail="请先完成大模型 API 与模型选择配置")
         started = launch_background_plan(project_id, target_lot_override=req.target_lot)
         if not started:
             raise HTTPException(status_code=409, detail="当前已有任务正在运行中")
@@ -96,6 +98,8 @@ async def api_start_run(project_id: str, req: RunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="项目不存在")
     if not proj.checklist:
         raise HTTPException(status_code=400, detail="尚未生成检查计划清单")
+    if not LLM_GATEWAY.has_configured_key("text_worker"):
+        raise HTTPException(status_code=400, detail="请先完成大模型 API 与模型选择配置")
 
     started = launch_background_inspection(project_id, recheck_only=req.recheck_only)
     if started:

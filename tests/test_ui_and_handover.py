@@ -52,8 +52,22 @@ def test_frontend_bundle_dark_mode_and_restrained_copy() -> None:
     assert js_files, "Compiled JS bundle must exist"
     js_text = js_files[0].read_text(encoding="utf-8")
 
-    # Verify concise macOS labels and safe settings cancel action are present
-    for concise in ("置入招标与响应文件", "实况", "报告", "原文", "形式预警", "浅色", "深色", "自动", "取消", "导出报告"):
+    # Verify concise macOS labels, safe settings cancel action, and mandatory SetupGate flow are present
+    for concise in (
+        "置入招标与响应文件",
+        "实况",
+        "报告",
+        "原文",
+        "形式预警",
+        "浅色",
+        "深色",
+        "自动",
+        "取消",
+        "导出报告",
+        "配置 API",
+        "选择模型",
+        "完成配置并进入工作台",
+    ):
         assert concise in js_text
 
     # Verify verbose headache-inducing prompts and browser alert() were removed
@@ -69,7 +83,20 @@ def test_frontend_bundle_dark_mode_and_restrained_copy() -> None:
 
 def test_handover_docs_and_gitignore_guardrails() -> None:
     gitignore = (BASE_DIR / ".gitignore").read_text(encoding="utf-8")
-    for pattern in ("*.docx", "*.pdf", "*.xlsx", "*检查报告.html", "*核查报告.html", "data/", ".env", "frontend/dist/", "*.tsbuildinfo", "release/", "BidGuard-*.zip"):
+    for pattern in (
+        "*.docx",
+        "*.pdf",
+        "*.xlsx",
+        "*检查报告.html",
+        "*核查报告.html",
+        "data/",
+        ".env",
+        "frontend/dist/",
+        "*.tsbuildinfo",
+        "release/",
+        "BidGuard-*.zip",
+        "BidGuard-*.exe",
+    ):
         assert pattern in gitignore
 
     agents_md = BASE_DIR / "AGENTS.md"
@@ -89,8 +116,11 @@ def test_handover_docs_and_gitignore_guardrails() -> None:
         "v0.4.0",
         "v0.5.0",
         "v0.6.0",
+        "v0.7.0",
         "BidGuard-Windows-x64.zip",
+        "BidGuard-Setup-x64.exe",
         "/api/settings/models",
+        "/api/settings/complete",
         "/cancel",
         "/export/html",
     ):
@@ -754,6 +784,19 @@ def test_windows_packaging_frozen_paths_and_launcher_selftest(tmp_path) -> None:
     assert resolved["DATA_DIR"] == fake_dir.resolve() / "data"
     assert resolved["BASE_DIR"] == fake_dir.resolve()
 
+    # 1b. Installed mode (.installed marker) stores user data under LOCALAPPDATA to survive upgrades
+    installed_dir = tmp_path / "installed_bidguard"
+    installed_dir.mkdir(parents=True, exist_ok=True)
+    (installed_dir / ".installed").write_text("installed=0.7.0\n", encoding="utf-8")
+    fake_localappdata = tmp_path / "localappdata"
+    resolved_installed = resolve_runtime_paths(
+        is_frozen=True,
+        meipass=installed_dir / "_internal",
+        executable=installed_dir / "BidGuard.exe",
+        env={"LOCALAPPDATA": str(fake_localappdata)},
+    )
+    assert resolved_installed["DATA_DIR"] == fake_localappdata / "BidGuard" / "data"
+
     # 2. Windows icon generation
     icon_mod_spec = importlib.util.spec_from_file_location(
         "bidguard_generate_icon", BASE_DIR / "packaging" / "generate_icon.py"
@@ -789,6 +832,7 @@ def test_windows_packaging_frozen_paths_and_launcher_selftest(tmp_path) -> None:
     assert "SELF_TEST_OK" in proc.stdout
     selftest_payload = json.loads(selftest_json.read_text(encoding="utf-8"))
     assert selftest_payload["ok"] is True
+    assert selftest_payload["setup_gate_verified"] is True
 
     # 4. Synthetic .docx parse + Word/Excel export verification (runs on CI without confidential fixtures)
     init_db()
@@ -847,14 +891,27 @@ def test_windows_packaging_frozen_paths_and_launcher_selftest(tmp_path) -> None:
     with zipfile.ZipFile(out_xlsx) as z_xls:
         assert "xl/workbook.xml" in z_xls.namelist()
 
-    # 5. Verify Windows packaging & GitHub Actions release files
+    # 5. Verify Windows packaging, Inno Setup installer & GitHub Actions release files
     workflow_file = BASE_DIR / ".github" / "workflows" / "release.yml"
     spec_file = BASE_DIR / "packaging" / "bidguard.spec"
+    iss_file = BASE_DIR / "packaging" / "bidguard.iss"
     ps_script = BASE_DIR / "scripts" / "build_windows.ps1"
-    assert workflow_file.exists() and spec_file.exists() and ps_script.exists()
+    assert workflow_file.exists() and spec_file.exists() and iss_file.exists() and ps_script.exists()
     wf_text = workflow_file.read_text(encoding="utf-8")
-    for expected in ("windows-latest", "BidGuard-Windows-x64.zip", "softprops/action-gh-release"):
+    for expected in (
+        "windows-latest",
+        "BidGuard-Windows-x64.zip",
+        "BidGuard-Setup-x64.exe",
+        "softprops/action-gh-release",
+        "-RequireInstaller",
+    ):
         assert expected in wf_text
+    spec_text = spec_file.read_text(encoding="utf-8")
+    assert 'collect_all("PIL")' in spec_text
+    assert "vcruntime140.dll" in spec_text
+    iss_text = iss_file.read_text(encoding="utf-8")
+    assert "BidGuard-Setup-x64" in iss_text
+    assert "PrivilegesRequired=lowest" in iss_text
     assert "--self-test" in ps_script.read_text(encoding="utf-8")
 
 
@@ -993,9 +1050,11 @@ async def test_standalone_html_report_export_and_sanitization(tmp_path) -> None:
         snap_raw = m.group(1)
         assert "<" not in snap_raw and ">" not in snap_raw
 
+        from backend.config import APP_VERSION
+
         snap = json.loads(snap_raw)
         assert snap["format"] == "bidguard-static-report-v1"
-        assert snap["app_version"] == "0.6.0"
+        assert snap["app_version"] == APP_VERSION
         assert "source_path" not in snap["project"]["tender_doc"]["metadata"]
         assert "source_path" not in snap["project"]["response_doc"]["metadata"]
         assert len(snap["outline"]) >= 1
@@ -1012,5 +1071,106 @@ async def test_standalone_html_report_export_and_sanitization(tmp_path) -> None:
             raw_webp = base64.b64decode(data_uri.split(",", 1)[1])
             with Image.open(io.BytesIO(raw_webp)) as im_out:
                 assert im_out.format == "WEBP"
+
+
+@pytest.mark.asyncio
+async def test_mandatory_setup_gate_api_and_validation() -> None:
+    import json
+    from backend.db import evaluate_setup_status, get_conn, get_settings, save_settings
+
+    init_db()
+    orig_settings = get_settings()
+    try:
+        # 1. Fresh unconfigured settings must block setup completion
+        fresh = orig_settings.model_copy(deep=True)
+        for p in fresh.providers:
+            p.api_key = ""
+        fresh.setup_completed = False
+        save_settings(fresh)
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_health0 = await client.get("/api/health")
+            assert r_health0.status_code == 200
+            assert r_health0.json()["configured"] is False
+
+            r_get0 = await client.get("/api/settings")
+            assert r_get0.status_code == 200
+            st0 = r_get0.json()["setup_status"]
+            assert st0["is_configured"] is False
+            assert st0["has_api_key"] is False
+            assert st0["models_configured"] is False
+
+            # Cannot complete with empty API keys
+            r_fail_empty = await client.post("/api/settings/complete", json=fresh.model_dump())
+            assert r_fail_empty.status_code == 400
+
+            # API key on deepseek ONLY while required routes still point to unkeyed dashscope -> 400
+            partial_cfg = fresh.model_copy(deep=True)
+            ds = next(p for p in partial_cfg.providers if p.id == "deepseek")
+            ds.api_key = "sk-ds-test-key"
+            r_fail_unmapped = await client.post("/api/settings/complete", json=partial_cfg.model_dump())
+            assert r_fail_unmapped.status_code == 400
+
+            # Bind required roles to deepseek, leave vision_worker enabled with empty model -> 400
+            for rk in ("master", "text_worker", "report_assembler"):
+                partial_cfg.routes[rk].provider_id = "deepseek"
+                partial_cfg.routes[rk].model = "deepseek-chat"
+            partial_cfg.routes["vision_worker"].provider_id = "deepseek"
+            partial_cfg.routes["vision_worker"].enabled = True
+            partial_cfg.routes["vision_worker"].model = ""
+            r_fail_vision = await client.post("/api/settings/complete", json=partial_cfg.model_dump())
+            assert r_fail_vision.status_code == 400
+
+            # Disabling optional vision_worker makes configuration complete -> 200
+            partial_cfg.routes["vision_worker"].enabled = False
+            r_ok = await client.post("/api/settings/complete", json=partial_cfg.model_dump())
+            assert r_ok.status_code == 200
+            st_ok = r_ok.json()["setup_status"]
+            assert st_ok["is_configured"] is True
+            assert st_ok["has_api_key"] is True
+            assert st_ok["models_configured"] is True
+            assert st_ok["setup_completed"] is True
+
+            r_health1 = await client.get("/api/health")
+            assert r_health1.json()["configured"] is True
+
+            # Clearing API key via PUT /api/settings immediately revokes setup_completed & re-locks
+            wiped = partial_cfg.model_copy(deep=True)
+            wiped.setup_completed = True
+            next(p for p in wiped.providers if p.id == "deepseek").api_key = ""
+            r_wiped = await client.put("/api/settings", json=wiped.model_dump())
+            assert r_wiped.status_code == 200
+            assert r_wiped.json()["settings"]["setup_completed"] is False
+            assert r_wiped.json()["setup_status"]["is_configured"] is False
+
+        # 2. Legacy v0.6.0 DB JSON without "setup_completed" key auto-migrates ONLY when keys+models are valid
+        legacy_valid = partial_cfg.model_dump()
+        legacy_valid.pop("setup_completed", None)
+        conn = get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO app_kv (key, value) VALUES ('settings', ?)",
+            (json.dumps(legacy_valid, ensure_ascii=False),),
+        )
+        conn.commit()
+        conn.close()
+        migrated_valid = get_settings()
+        assert migrated_valid.setup_completed is True
+        assert evaluate_setup_status(migrated_valid).is_configured is True
+
+        legacy_empty = fresh.model_dump()
+        legacy_empty.pop("setup_completed", None)
+        conn = get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO app_kv (key, value) VALUES ('settings', ?)",
+            (json.dumps(legacy_empty, ensure_ascii=False),),
+        )
+        conn.commit()
+        conn.close()
+        migrated_empty = get_settings()
+        assert migrated_empty.setup_completed is False
+        assert evaluate_setup_status(migrated_empty).is_configured is False
+    finally:
+        save_settings(orig_settings)
 
 

@@ -18,14 +18,18 @@
 
 ## 快速启动
 
-### 方式一：Windows 免安装独立桌面版（推荐终端用户）
+### 方式一：Windows 零依赖独立桌面版（推荐终端用户）
 
-**无需安装 Python 或 Node.js**：
-1. 在 GitHub 仓库右侧 **Releases** 页面下载最新压缩包 `BidGuard-Windows-x64.zip`；
-2. 将压缩包完整解压至任意本地文件夹；
-3. 双击运行 **`BidGuard.exe`**，系统会自动以独立应用窗口（或默认浏览器）启动工作台。
+**无需安装 Python、Node.js 或 VC++ 运行库**：
+- **单文件安装版（推荐）**：在 GitHub 右侧 **Releases** 下载 `BidGuard-Setup-x64.exe`，双击按向导安装（无需管理员权限），安装完毕自动创建桌面快捷方式并启动；
+- **绿色便携版**：下载 `BidGuard-Windows-x64.zip` 完整解压至任意本地目录，双击 **`BidGuard.exe`** 直接运行。
 
-> 如需在本地 Windows 环境自行打包：`pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1`，产物位于 `release/BidGuard-Windows-x64.zip`。每次推送 `v*` 标签（如 `git tag v0.5.0 && git push origin v0.5.0`）或在 GitHub 页面发布 Release 时，GitHub Actions 会自动编译测试并附带 `BidGuard-Windows-x64.zip` 发布至 Releases。
+**首次启动配置流程（必填）**：
+1. 软件打开后将自动进入初始化配置向导（未完成配置前无法进入主工作台）；
+2. **第一步「配置 API」**：选择大模型供应商（或自定义 OpenAI 兼容网关），填写自己的 `Base URL` 与 `API Key`，支持一键拉取模型列表与连通性测试；
+3. **第二步「选择模型」**：为主控规划、文本核查、视觉验图（可选）及报告总装绑定模型后，点击「完成配置并进入工作台」即可使用（配置保存在本地数据库，后续启动自动免重配）。
+
+> 如需在本地 Windows 环境自行打包：`pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1`，将在 `release/` 下生成 `BidGuard-Setup-x64.exe` 与 `BidGuard-Windows-x64.zip`。推送 `v*` 标签（如 `git tag -a v0.7.0 -m "Release v0.7.0" && git push origin v0.7.0`）即可触发 GitHub Actions 自动编译测试并发布至 Releases。
 
 ### 方式二：macOS / Linux 源码一键启动
 
@@ -64,7 +68,7 @@ chmod +x run.sh
 │   ├── exporters/           # 交互式单文件 HTML 快照报告（及兼容 Word/Excel）导出器
 │   └── routers/             # 项目/上传、会话/SSE、报告导出、系统设置 API
 ├── frontend/                # React 19 + TypeScript + Tailwind v4 macOS 工作台
-├── packaging/               # Windows 多分辨率 .ico 图标生成与 PyInstaller 打包配置 (.spec)
+├── packaging/               # Windows 多分辨率 .ico 图标生成、PyInstaller (.spec) 与 Inno Setup 安装脚本 (.iss)
 ├── scripts/
 │   └── build_windows.ps1    # Windows 独立可执行程序与发布 Zip 一键构建脚本
 ├── .github/workflows/

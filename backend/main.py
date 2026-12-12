@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
+from typing import Any
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import APP_VERSION, FRONTEND_DIST_DIR, ensure_data_dirs
-from backend.db import init_db
+from backend.db import evaluate_setup_status, init_db
 from backend.routers import chat_stream, projects, reports, settings
 
 
@@ -42,8 +44,13 @@ app.include_router(reports.router)
 
 
 @app.get("/api/health")
-async def health_check() -> dict[str, str]:
-    return {"status": "ok", "app": "bidguard", "version": APP_VERSION}
+async def health_check() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "app": "bidguard",
+        "version": APP_VERSION,
+        "configured": evaluate_setup_status().is_configured,
+    }
 
 
 if FRONTEND_DIST_DIR.exists():

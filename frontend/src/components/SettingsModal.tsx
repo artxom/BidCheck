@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   X,
   Check,
@@ -11,273 +11,39 @@ import {
   Moon,
   Monitor,
   RefreshCw,
-  ChevronsUpDown,
-  Search,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ThemeMode } from '../theme';
 import type {
   AppSettings,
   ProviderConfig,
+  ProviderPreset,
   RemoteModelInfo,
   RoleDefinition,
   RoleRouteConfig,
+  SetupStatus,
 } from '../types';
+import { evaluateLocalSetup, isProviderConfigured } from '../utils/setupHelpers';
+import { ModelPicker } from './ModelPicker';
 
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   themeMode: ThemeMode;
   onChangeThemeMode: (mode: ThemeMode) => void;
+  onSettingsSaved?: (settings: AppSettings, setupStatus: SetupStatus) => void;
 }
-
-interface ModelPickerProps {
-  roleIndex: number;
-  provider: ProviderConfig | undefined;
-  currentModel: string;
-  models: RemoteModelInfo[];
-  loading: boolean;
-  error: string;
-  isVisionRole: boolean;
-  isOpen: boolean;
-  onToggleOpen: () => void;
-  onClosePopover: () => void;
-  onRefresh: () => void;
-  onSelectModel: (modelId: string, remoteInfo?: RemoteModelInfo) => void;
-  onGoConfigureKey: () => void;
-}
-
-const ModelPicker: React.FC<ModelPickerProps> = ({
-  roleIndex,
-  provider,
-  currentModel,
-  models,
-  loading,
-  error,
-  isVisionRole,
-  isOpen,
-  onToggleOpen,
-  onClosePopover,
-  onRefresh,
-  onSelectModel,
-  onGoConfigureKey,
-}) => {
-  const [query, setQuery] = useState('');
-  const boxRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!isOpen) {
-      setQuery('');
-      return;
-    }
-    const timer = setTimeout(() => searchRef.current?.focus(), 20);
-    const handleOutside = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
-        onClosePopover();
-      }
-    };
-    window.addEventListener('mousedown', handleOutside);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener('mousedown', handleOutside);
-    };
-  }, [isOpen, onClosePopover]);
-
-  const hasKey = Boolean(provider?.api_key.trim() && provider?.base_url.trim());
-  const matchedRemote = models.find((m) => m.id === currentModel);
-
-  const q = query.trim().toLowerCase();
-  const ordered = isVisionRole
-    ? [...models].sort((a, b) => Number(b.vision) - Number(a.vision) || a.id.localeCompare(b.id))
-    : models;
-  const filtered = q ? ordered.filter((m) => m.id.toLowerCase().includes(q)) : ordered;
-  const exactMatch = q ? models.some((m) => m.id.toLowerCase() === q) : true;
-  const openUpward = roleIndex >= 2;
-
-  return (
-    <div ref={boxRef} className="relative">
-      <div className="flex items-center justify-between mb-0.5">
-        <label className="text-[10.5px] text-[#8E8E93]">模型</label>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading || !hasKey}
-          title="从 API 刷新模型列表"
-          className="text-[10px] text-[#8E8E93] hover:text-[#007AFF] dark:hover:text-[#409CFF] disabled:opacity-40 flex items-center gap-0.5 transition-colors"
-        >
-          <RefreshCw className={`w-2.5 h-2.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>刷新</span>
-        </button>
-      </div>
-
-      <button
-        type="button"
-        onClick={onToggleOpen}
-        className="w-full h-[30px] rounded-[6px] macos-input px-2 text-left flex items-center justify-between gap-1.5 text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7] outline-none"
-      >
-        <span className="flex items-center gap-1 min-w-0 flex-1">
-          <span className="truncate font-mono">{currentModel || '选择模型'}</span>
-          {matchedRemote?.vision && (
-            <span className="px-1 py-[0.5px] rounded-[3px] bg-[#007AFF]/12 dark:bg-[#0A84FF]/20 text-[#007AFF] dark:text-[#409CFF] text-[9.5px] font-semibold shrink-0">
-              VL
-            </span>
-          )}
-        </span>
-        <ChevronsUpDown className="w-3 h-3 text-[#8E8E93] shrink-0" />
-      </button>
-
-      {isOpen && (
-        <div
-          className={`absolute left-0 ${
-            openUpward ? 'bottom-full mb-1' : 'top-full mt-1'
-          } w-[310px] max-w-[80vw] rounded-[10px] macos-popover p-1.5 z-50`}
-        >
-          <div className="flex items-center gap-1.5 px-2 h-[28px] rounded-[6px] macos-input mb-1.5">
-            <Search className="w-3 h-3 text-[#8E8E93] shrink-0" />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && query.trim()) {
-                  e.preventDefault();
-                  const first = filtered[0];
-                  if (first && exactMatch) {
-                    onSelectModel(first.id, first);
-                  } else if (first && filtered.length === 1) {
-                    onSelectModel(first.id, first);
-                  } else {
-                    onSelectModel(query.trim());
-                  }
-                  onClosePopover();
-                } else if (e.key === 'Escape') {
-                  e.stopPropagation();
-                  onClosePopover();
-                }
-              }}
-              placeholder="搜索模型或输入接入点…"
-              className="flex-1 min-w-0 bg-transparent text-[11.5px] text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-[#8E8E93] outline-none font-mono"
-            />
-          </div>
-
-          {!hasKey ? (
-            <div className="py-3 px-2 text-center space-y-2">
-              <div className="text-[11.5px] text-[#8E8E93]">未配置供应商密钥</div>
-              <button
-                type="button"
-                onClick={() => {
-                  onClosePopover();
-                  onGoConfigureKey();
-                }}
-                className="h-[26px] px-3 rounded-[6px] macos-btn-primary text-[11.5px] font-medium"
-              >
-                先去配置 API Key
-              </button>
-            </div>
-          ) : loading && models.length === 0 ? (
-            <div className="py-4 flex items-center justify-center gap-1.5 text-[11.5px] text-[#8E8E93]">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007AFF] dark:text-[#0A84FF]" />
-              <span>拉取模型列表…</span>
-            </div>
-          ) : error && models.length === 0 ? (
-            <div className="py-2.5 px-2 space-y-2 text-center">
-              <div className="text-[11px] text-[#DC2626] dark:text-[#FF6961] break-words">
-                {error}
-              </div>
-              <button
-                type="button"
-                onClick={onRefresh}
-                className="h-[24px] px-2.5 rounded-[5px] macos-btn-secondary text-[11px] text-[#1D1D1F] dark:text-[#F5F5F7]"
-              >
-                重试
-              </button>
-            </div>
-          ) : (
-            <div className="max-h-[168px] overflow-y-auto space-y-0.5">
-              {filtered.map((m) => {
-                const selected = m.id === currentModel;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      onSelectModel(m.id, m);
-                      onClosePopover();
-                    }}
-                    className={`w-full text-left px-2 py-1.5 rounded-[6px] text-[11.5px] flex items-center justify-between gap-2 transition-colors ${
-                      selected
-                        ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
-                        : 'text-[#1D1D1F] dark:text-[#F5F5F7] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0 flex-1">
-                      <Check
-                        className={`w-3 h-3 shrink-0 ${
-                          selected ? 'opacity-100' : 'opacity-0'
-                        }`}
-                      />
-                      <span className="truncate font-mono">{m.id}</span>
-                    </span>
-
-                    <span className="flex items-center gap-1 shrink-0">
-                      {m.vision && (
-                        <span
-                          className={`px-1 py-[0.5px] rounded-[3px] text-[9.5px] font-semibold ${
-                            selected
-                              ? 'bg-white/20 text-white'
-                              : 'bg-[#007AFF]/12 dark:bg-[#0A84FF]/20 text-[#007AFF] dark:text-[#409CFF]'
-                          }`}
-                        >
-                          VL
-                        </span>
-                      )}
-                      {m.input_price !== null && m.output_price !== null && (
-                        <span
-                          className={`text-[10px] tabular-nums ${
-                            selected ? 'text-white/80' : 'text-[#8E8E93]'
-                          }`}
-                        >
-                          ¥{m.input_price}/{m.output_price}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
-
-              {!exactMatch && query.trim() && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectModel(query.trim());
-                    onClosePopover();
-                  }}
-                  className="w-full text-left px-2 py-1.5 rounded-[6px] text-[11.5px] text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/10 dark:hover:bg-[#0A84FF]/15 font-mono truncate"
-                >
-                  使用 &ldquo;{query.trim()}&rdquo;
-                </button>
-              )}
-
-              {filtered.length === 0 && !query.trim() && (
-                <div className="py-3 text-center text-[11.5px] text-[#8E8E93]">暂无可用模型</div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
   themeMode,
   onChangeThemeMode,
+  onSettingsSaved,
 }) => {
   const [tab, setTab] = useState<'providers' | 'routes'>('providers');
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
   const [selectedProvId, setSelectedProvId] = useState<string>('dashscope');
   const [showKey, setShowKey] = useState(false);
@@ -294,9 +60,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const loadModelsForProvider = useCallback(
     async (prov: ProviderConfig, forceRefresh = false) => {
+      if (!isProviderConfigured(prov)) return;
       const base = prov.base_url.trim();
       const key = prov.api_key.trim();
-      if (!base || !key) return;
 
       setLoadingProv((prev) => ({ ...prev, [prov.id]: true }));
       setProvModelErr((prev) => ({ ...prev, [prov.id]: '' }));
@@ -327,12 +93,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     api.getSettings().then((res) => {
       setSettings(res.settings);
+      setPresets(res.presets);
       setRoles(res.roles);
       if (res.settings.providers.length > 0) {
-        const firstProv = res.settings.providers[0];
-        setSelectedProvId(firstProv.id);
-        if (firstProv.api_key.trim() && firstProv.base_url.trim()) {
-          loadModelsForProvider(firstProv);
+        const preferredProv =
+          res.settings.providers.find((p) => isProviderConfigured(p)) ||
+          res.settings.providers[0];
+        setSelectedProvId(preferredProv.id);
+        if (isProviderConfigured(preferredProv)) {
+          loadModelsForProvider(preferredProv);
         }
       }
     });
@@ -349,8 +118,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!open || !settings || tab !== 'routes') return;
     for (const p of settings.providers) {
       if (
-        p.api_key.trim() &&
-        p.base_url.trim() &&
+        isProviderConfigured(p) &&
         !modelsByProv[p.id] &&
         !loadingProv[p.id] &&
         !provModelErr[p.id]
@@ -362,6 +130,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open || !settings) return null;
 
+  const presetMap = new Map(presets.map((p) => [p.id, p]));
+  const evaluation = evaluateLocalSetup(settings, roles);
   const activeProv =
     settings.providers.find((p) => p.id === selectedProvId) || settings.providers[0];
   const activeModels = activeProv ? modelsByProv[activeProv.id] || [] : [];
@@ -383,12 +153,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSelectedProvId(prov.id);
     setTestResult(null);
     setTestModel('');
-    if (
-      prov.api_key.trim() &&
-      prov.base_url.trim() &&
-      !modelsByProv[prov.id] &&
-      !loadingProv[prov.id]
-    ) {
+    if (isProviderConfigured(prov) && !modelsByProv[prov.id] && !loadingProv[prov.id]) {
       loadModelsForProvider(prov);
     }
   };
@@ -424,8 +189,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      const res = await api.saveSettings(settings);
+      const payload: AppSettings = {
+        ...settings,
+        setup_completed: evaluation.canComplete ? true : false,
+      };
+      const res = await api.saveSettings(payload);
       setSettings(res.settings);
+      onSettingsSaved?.(res.settings, res.setup_status);
+      if (!res.setup_status.is_configured) {
+        onClose();
+        return;
+      }
       setSavedToast(true);
       setTimeout(() => setSavedToast(false), 1600);
     } finally {
@@ -522,7 +296,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="flex-1 overflow-y-auto space-y-0.5">
                 {settings.providers.map((p) => {
                   const active = p.id === activeProv?.id;
-                  const hasKey = Boolean(p.api_key.trim());
+                  const hasKey = isProviderConfigured(p);
                   return (
                     <button
                       key={p.id}
@@ -578,7 +352,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     value={activeProv.base_url}
                     onChange={(e) => updateProvider({ base_url: e.target.value })}
                     onBlur={() => {
-                      if (activeProv.base_url.trim() && activeProv.api_key.trim()) {
+                      if (isProviderConfigured(activeProv)) {
                         loadModelsForProvider(activeProv, true);
                       }
                     }}
@@ -597,7 +371,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       value={activeProv.api_key}
                       onChange={(e) => updateProvider({ api_key: e.target.value })}
                       onBlur={() => {
-                        if (activeProv.base_url.trim() && activeProv.api_key.trim()) {
+                        if (isProviderConfigured(activeProv)) {
                           loadModelsForProvider(activeProv, true);
                         }
                       }}
@@ -641,11 +415,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <button
                       type="button"
-                      disabled={
-                        activeModelLoading ||
-                        !activeProv.api_key.trim() ||
-                        !activeProv.base_url.trim()
-                      }
+                      disabled={activeModelLoading || !isProviderConfigured(activeProv)}
                       onClick={() => loadModelsForProvider(activeProv, true)}
                       title="拉取模型列表"
                       className="h-[30px] px-2.5 rounded-[6px] macos-btn-secondary disabled:opacity-45 text-[12px] text-[#1D1D1F] dark:text-[#F5F5F7] flex items-center gap-1"
@@ -658,7 +428,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
 
                     <button
-                      disabled={testing || !activeProv.api_key.trim() || !effectiveTestModel}
+                      disabled={testing || !isProviderConfigured(activeProv) || !effectiveTestModel}
                       onClick={handleTest}
                       className="h-[30px] px-3 rounded-[6px] macos-btn-secondary disabled:opacity-45 text-[12px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] flex items-center gap-1.5"
                     >
@@ -708,6 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               if (!route) return null;
               const prov = settings.providers.find((p) => p.id === route.provider_id);
               const provModels = modelsByProv[route.provider_id] || [];
+              const provPreset = presetMap.get(route.provider_id);
               const isPickerOpen = openPickerRole === rDef.role;
 
               return (
@@ -773,8 +544,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                           if (
                             nextProv &&
-                            nextProv.api_key.trim() &&
-                            nextProv.base_url.trim() &&
+                            isProviderConfigured(nextProv) &&
                             !modelsByProv[nextPid] &&
                             !loadingProv[nextPid]
                           ) {
@@ -797,6 +567,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         provider={prov}
                         currentModel={route.model}
                         models={provModels}
+                        suggestedModels={provPreset?.suggested_models}
                         loading={Boolean(loadingProv[route.provider_id])}
                         error={provModelErr[route.provider_id] || ''}
                         isVisionRole={rDef.role === 'vision_worker'}
@@ -913,6 +684,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {!evaluation.canComplete && (
+              <span className="text-[11px] text-[#B45309] dark:text-[#FF9F0A] mr-1">
+                保存后需重新完成配置
+              </span>
+            )}
             {savedToast && (
               <span className="text-[12px] text-[#34C759] dark:text-[#30D158] flex items-center gap-1 mr-1 font-medium">
                 <Check className="w-3.5 h-3.5" />

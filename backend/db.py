@@ -14,6 +14,7 @@ from typing import Any
 from backend.config import (
     AST_CACHE_DIR,
     DB_PATH,
+    IS_FROZEN,
     MEDIA_CACHE_DIR,
     PROVIDER_PRESETS,
     REPORTS_DIR,
@@ -31,6 +32,7 @@ from backend.schemas import (
     ProjectDetail,
     ProviderConfig,
     RoleRouteConfig,
+    SetupStatus,
     TelemetrySnapshot,
 )
 
@@ -114,16 +116,85 @@ def init_db() -> None:
         conn.close()
 
 
+REQUIRED_ROLES: tuple[str, ...] = ("master", "text_worker", "report_assembler")
+_ROLE_LABEL_MAP: dict[str, str] = {r["role"]: r["label"] for r in ROLE_DEFINITIONS}
+
+
+def _is_valid_base_url(url: str) -> bool:
+    clean = (url or "").strip().lower()
+    return clean.startswith("http://") or clean.startswith("https://")
+
+
+def evaluate_setup_status(settings: AppSettings | None = None) -> SetupStatus:
+    """Evaluate whether the user has completed mandatory LLM API and model selection configuration."""
+    cfg = settings if settings is not None else get_settings()
+    prov_map = {p.id: p for p in cfg.providers}
+    configured_provider_ids = [
+        p.id
+        for p in cfg.providers
+        if p.enabled and _is_valid_base_url(p.base_url) and bool(p.api_key.strip())
+    ]
+    configured_set = set(configured_provider_ids)
+    has_api_key = bool(configured_provider_ids)
+
+    missing_roles: list[str] = []
+    issues: list[str] = []
+    if not has_api_key:
+        issues.append("尚未配置有效的大模型 API（Base URL 与 API Key）")
+
+    vision_route = cfg.routes.get("vision_worker")
+    roles_to_check = list(REQUIRED_ROLES)
+    if vision_route and vision_route.enabled:
+        roles_to_check.append("vision_worker")
+
+    for role_key in roles_to_check:
+        label = _ROLE_LABEL_MAP.get(role_key, role_key)
+        route = cfg.routes.get(role_key)
+        if not route or (role_key in REQUIRED_ROLES and not route.enabled):
+            missing_roles.append(role_key)
+            issues.append(f"「{label}」未启用")
+            continue
+        prov = prov_map.get(route.provider_id)
+        if not prov or route.provider_id not in configured_set:
+            missing_roles.append(role_key)
+            prov_name = prov.name if prov else route.provider_id
+            issues.append(f"「{label}」所选供应商（{prov_name}）未配置有效 API")
+            continue
+        if not route.model.strip():
+            missing_roles.append(role_key)
+            issues.append(f"「{label}」尚未选择模型")
+
+    models_configured = len(missing_roles) == 0
+    setup_completed = bool(cfg.setup_completed and has_api_key and models_configured)
+    is_configured = bool(setup_completed and has_api_key and models_configured)
+
+    return SetupStatus(
+        is_configured=is_configured,
+        has_api_key=has_api_key,
+        models_configured=models_configured,
+        setup_completed=setup_completed,
+        configured_provider_ids=configured_provider_ids,
+        missing_roles=missing_roles,
+        issues=issues,
+    )
+
+
 def _build_default_settings() -> AppSettings:
-    env_keys = {
-        "dashscope": os.environ.get("DASHSCOPE_API_KEY", ""),
-        "deepseek": os.environ.get("DEEPSEEK_API_KEY", ""),
-        "volcengine": os.environ.get("ARK_API_KEY", ""),
-        "siliconflow": os.environ.get("SILICONFLOW_API_KEY", ""),
-        "openai": os.environ.get("OPENAI_API_KEY", ""),
-        "gemini": os.environ.get("GEMINI_API_KEY", ""),
-        "openrouter": os.environ.get("OPENROUTER_API_KEY", ""),
-    }
+    # Frozen standalone desktop distribution must never silently pull ambient host env keys;
+    # users explicitly configure their own API key & models on first launch.
+    env_keys = (
+        {}
+        if IS_FROZEN
+        else {
+            "dashscope": os.environ.get("DASHSCOPE_API_KEY", ""),
+            "deepseek": os.environ.get("DEEPSEEK_API_KEY", ""),
+            "volcengine": os.environ.get("ARK_API_KEY", ""),
+            "siliconflow": os.environ.get("SILICONFLOW_API_KEY", ""),
+            "openai": os.environ.get("OPENAI_API_KEY", ""),
+            "gemini": os.environ.get("GEMINI_API_KEY", ""),
+            "openrouter": os.environ.get("OPENROUTER_API_KEY", ""),
+        }
+    )
 
     providers: list[ProviderConfig] = []
     active_default_pid = "dashscope"
@@ -181,7 +252,7 @@ def _build_default_settings() -> AppSettings:
             enabled=True,
         ),
     }
-    return AppSettings(providers=providers, routes=routes)
+    return AppSettings(providers=providers, routes=routes, setup_completed=False)
 
 
 def get_settings() -> AppSettings:
@@ -198,19 +269,32 @@ def get_settings() -> AppSettings:
             conn.close()
             return defaults
         conn.close()
-        return AppSettings.model_validate_json(row["value"])
+        raw_dict = json.loads(row["value"])
+        cfg = AppSettings.model_validate(raw_dict)
+        # Seamless upgrade for pre-v0.7.0 databases that already had valid keys + models configured
+        if isinstance(raw_dict, dict) and "setup_completed" not in raw_dict:
+            probe = evaluate_setup_status(cfg.model_copy(update={"setup_completed": True}))
+            if probe.has_api_key and probe.models_configured:
+                cfg.setup_completed = True
+        return cfg
 
 
 def save_settings(settings: AppSettings) -> AppSettings:
+    normalized = settings.model_copy(deep=True)
+    # Never allow persisting setup_completed=True when API keys or required models are incomplete
+    if normalized.setup_completed:
+        probe = evaluate_setup_status(normalized)
+        if not (probe.has_api_key and probe.models_configured):
+            normalized.setup_completed = False
     with _DB_LOCK:
         conn = get_conn()
         conn.execute(
             "INSERT OR REPLACE INTO app_kv (key, value) VALUES ('settings', ?)",
-            (settings.model_dump_json(),),
+            (normalized.model_dump_json(),),
         )
         conn.commit()
         conn.close()
-        return settings
+        return normalized
 
 
 def create_project(name: str = "新建项目") -> ProjectDetail:

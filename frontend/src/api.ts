@@ -16,6 +16,7 @@ import type {
   RemoteModelInfo,
   RoleDefinition,
   SectionDetail,
+  SetupStatus,
   WorkspaceSample,
 } from './types';
 
@@ -200,16 +201,24 @@ export const api = {
   getSettings: () =>
     requestJson<{
       settings: AppSettings;
+      setup_status: SetupStatus;
       presets: ProviderPreset[];
       roles: RoleDefinition[];
       storage: { cache_bytes: number; cache_mb: number };
     }>('/api/settings'),
 
   saveSettings: (settings: AppSettings) =>
-    requestJson<{ settings: AppSettings }>('/api/settings', {
+    requestJson<{ settings: AppSettings; setup_status: SetupStatus }>('/api/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settings),
+    }),
+
+  completeSetup: (settings: AppSettings) =>
+    requestJson<{ settings: AppSettings; setup_status: SetupStatus }>('/api/settings/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...settings, setup_completed: true }),
     }),
 
   fetchModels: (payload: {

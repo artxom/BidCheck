@@ -26,6 +26,7 @@ dist/
 build/
 release/
 BidGuard-*.zip
+BidGuard-*.exe
 
 # Frontend
 frontend/node_modules/

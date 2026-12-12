@@ -7,7 +7,10 @@ import { Sidebar } from './components/Sidebar';
 import { MasterChatPane } from './components/MasterChatPane';
 import { InspectorPane, type InspectorTab } from './components/InspectorPane';
 import { SettingsModal } from './components/SettingsModal';
+import { SetupGate } from './components/SetupGate';
+import { Loader2 } from 'lucide-react';
 import type {
+  AppSettings,
   ChatMessage,
   ChecklistItem,
   DeterministicFinding,
@@ -15,6 +18,9 @@ import type {
   OutlineSectionLite,
   ProjectDetail,
   ProjectListItem,
+  ProviderPreset,
+  RoleDefinition,
+  SetupStatus,
   TelemetrySnapshot,
   WorkspaceSample,
 } from './types';
@@ -30,6 +36,15 @@ export const App: React.FC = () => {
     typeof window !== 'undefined' ? window.innerWidth < 860 : false,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [setupChecked, setSetupChecked] = useState<boolean>(() => isSnapshot);
+  const [setupPayload, setSetupPayload] = useState<{
+    settings: AppSettings;
+    setupStatus: SetupStatus;
+    presets: ProviderPreset[];
+    roles: RoleDefinition[];
+  } | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [workbenchReady, setWorkbenchReady] = useState<boolean>(() => isSnapshot);
   const [toastError, setToastError] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(
@@ -94,33 +109,58 @@ export const App: React.FC = () => {
     [loadOutline],
   );
 
-  // Initial bootstrap + macOS shortcuts (Cmd+, Settings, Cmd+\ Sidebar)
-  useEffect(() => {
-    if (!isSnapshot) {
-      (async () => {
-        const [sampleRes, settingsRes] = await Promise.all([
-          api.listWorkspaceSamples(),
-          api.getSettings(),
-        ]);
-        setSamples(sampleRes.samples);
-        setCacheMb(settingsRes.storage.cache_mb);
+  const isConfigured = isSnapshot || Boolean(setupPayload?.setupStatus.is_configured);
 
-        const list = await refreshProjectList();
-        if (list.length > 0) {
-          await selectProject(list[0].id);
-        } else {
-          const created = await api.createProject();
-          await refreshProjectList();
-          setActiveProject(created.project);
-        }
-      })();
+  const bootstrapWorkbench = useCallback(async () => {
+    const sampleRes = await api.listWorkspaceSamples();
+    setSamples(sampleRes.samples);
+
+    const list = await refreshProjectList();
+    if (list.length > 0) {
+      await selectProject(list[0].id);
+    } else {
+      const created = await api.createProject();
+      await refreshProjectList();
+      setActiveProject(created.project);
     }
+    setWorkbenchReady(true);
+  }, [refreshProjectList, selectProject]);
 
+  const loadInitialSetup = useCallback(async () => {
+    setSetupError(null);
+    setSetupChecked(false);
+    try {
+      const settingsRes = await api.getSettings();
+      setCacheMb(settingsRes.storage.cache_mb);
+      setSetupPayload({
+        settings: settingsRes.settings,
+        setupStatus: settingsRes.setup_status,
+        presets: settingsRes.presets,
+        roles: settingsRes.roles,
+      });
+      setSetupChecked(true);
+      if (settingsRes.setup_status.is_configured) {
+        await bootstrapWorkbench();
+      }
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : '无法连接本地服务');
+      setSetupChecked(true);
+    }
+  }, [bootstrapWorkbench]);
+
+  // Initial setup gate check (blocks workbench until API & model configuration is complete)
+  useEffect(() => {
+    if (isSnapshot) return;
+    loadInitialSetup();
+  }, [isSnapshot, loadInitialSetup]);
+
+  // Global macOS shortcuts (Cmd+, Settings, Cmd+\ Sidebar) & responsive viewport tracking
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!isSnapshot && (e.metaKey || e.ctrlKey) && e.key === ',') {
+      if (!isSnapshot && isConfigured && (e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         setSettingsOpen((v) => !v);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+      } else if (isConfigured && (e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
       }
@@ -142,12 +182,12 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
     };
-  }, [isSnapshot, refreshProjectList, selectProject]);
+  }, [isSnapshot, isConfigured]);
 
-  // Real-time SSE connection per active project
+  // Real-time SSE connection per active project (only active once setup is completed)
   useEffect(() => {
     const projId = activeProject?.id;
-    if (isSnapshot || !projId) return;
+    if (isSnapshot || !isConfigured || !projId) return;
 
     const es = new EventSource(`/api/projects/${projId}/events`);
 
@@ -224,7 +264,7 @@ export const App: React.FC = () => {
     return () => {
       es.close();
     };
-  }, [isSnapshot, activeProject?.id, loadOutline, refreshProjectList]);
+  }, [isSnapshot, isConfigured, activeProject?.id, loadOutline, refreshProjectList]);
 
   const handleCreateProject = async () => {
     const res = await api.createProject();
@@ -380,10 +420,74 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSetupComplete = async (nextSettings: AppSettings, nextStatus: SetupStatus) => {
+    setSetupPayload((prev) =>
+      prev
+        ? { ...prev, settings: nextSettings, setupStatus: nextStatus }
+        : prev,
+    );
+    if (nextStatus.is_configured && !workbenchReady) {
+      await bootstrapWorkbench();
+    }
+  };
+
+  const handleSettingsSaved = (nextSettings: AppSettings, nextStatus: SetupStatus) => {
+    setSetupPayload((prev) =>
+      prev
+        ? { ...prev, settings: nextSettings, setupStatus: nextStatus }
+        : prev,
+    );
+    if (!nextStatus.is_configured) {
+      setSettingsOpen(false);
+    }
+  };
+
   const isRunning =
     activeProject?.telemetry.stage === 'inspecting' ||
     activeProject?.telemetry.stage === 'planning' ||
     activeProject?.telemetry.stage === 'assembling_report';
+
+  if (!isSnapshot && !setupChecked) {
+    return (
+      <div className="w-screen h-screen flex items-center justify-center bg-[#F4F4F6] dark:bg-[#161618] text-[#6E6E73] dark:text-[#98989D]">
+        <div className="flex items-center gap-2 text-[12.5px]">
+          <Loader2 className="w-4 h-4 animate-spin text-[#007AFF] dark:text-[#0A84FF]" />
+          <span>正在加载配置…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isSnapshot && setupChecked && !setupPayload) {
+    return (
+      <div className="w-screen h-screen flex flex-col items-center justify-center gap-3 bg-[#F4F4F6] dark:bg-[#161618] text-[#1D1D1F] dark:text-[#F5F5F7] p-4">
+        <div className="text-[13px] font-medium text-[#DC2626] dark:text-[#FF6961]">
+          {setupError || '初始化配置加载失败'}
+        </div>
+        <button
+          type="button"
+          onClick={loadInitialSetup}
+          className="h-[30px] px-4 rounded-[7px] macos-btn-primary text-[12px] font-medium"
+        >
+          重试连接
+        </button>
+      </div>
+    );
+  }
+
+  if (!isSnapshot && setupPayload && !setupPayload.setupStatus.is_configured) {
+    return (
+      <SetupGate
+        initialSettings={setupPayload.settings}
+        initialStatus={setupPayload.setupStatus}
+        presets={setupPayload.presets}
+        roles={setupPayload.roles}
+        themeMode={themeMode}
+        onChangeThemeMode={setThemeMode}
+        onComplete={handleSetupComplete}
+      />
+    );
+  }
 
   return (
     <div className="w-screen h-screen flex flex-col bg-[#F4F4F6] dark:bg-[#161618] text-[#1D1D1F] dark:text-[#F5F5F7] overflow-hidden transition-colors duration-150">
@@ -528,6 +632,7 @@ export const App: React.FC = () => {
           onClose={() => setSettingsOpen(false)}
           themeMode={themeMode}
           onChangeThemeMode={setThemeMode}
+          onSettingsSaved={handleSettingsSaved}
         />
       )}
     </div>

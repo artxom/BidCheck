@@ -155,7 +155,11 @@ async def _finalize_mounted_doc(project_id: str, doc_role: str, file_path: Path)
 @router.get("/workspace-samples")
 async def list_workspace_samples() -> dict[str, Any]:
     samples: list[dict[str, Any]] = []
-    for p in sorted(BASE_DIR.iterdir()):
+    try:
+        entries = sorted(BASE_DIR.iterdir())
+    except OSError:
+        return {"samples": []}
+    for p in entries:
         if p.is_file() and p.suffix.lower() in (".docx", ".pdf") and not p.name.startswith("~$"):
             guessed_role = "response" if ("响应" in p.name or "投标" in p.name) else "tender"
             samples.append(

@@ -35,6 +35,17 @@ export interface RoleRouteConfig {
 export interface AppSettings {
   providers: ProviderConfig[];
   routes: Record<string, RoleRouteConfig>;
+  setup_completed?: boolean;
+}
+
+export interface SetupStatus {
+  is_configured: boolean;
+  has_api_key: boolean;
+  models_configured: boolean;
+  setup_completed: boolean;
+  configured_provider_ids: string[];
+  missing_roles: string[];
+  issues: string[];
 }
 
 export interface SuggestedModel {

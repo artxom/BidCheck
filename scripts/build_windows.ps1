@@ -1,5 +1,6 @@
 ﻿param(
-    [switch]$SkipFrontendBuild
+    [switch]$SkipFrontendBuild,
+    [switch]$RequireInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +11,13 @@ $FrontendIndex = Join-Path $FrontendDir "dist\index.html"
 $DistDir = Join-Path $Root "dist\BidGuard"
 $ReleaseDir = Join-Path $Root "release"
 $ZipPath = Join-Path $ReleaseDir "BidGuard-Windows-x64.zip"
+$InstallerPath = Join-Path $ReleaseDir "BidGuard-Setup-x64.exe"
+
+# Read APP_VERSION from backend/config.py so all artifacts stay in sync
+$ConfigPy = Get-Content (Join-Path $Root "backend\config.py") -Raw -Encoding UTF8
+$VersionMatch = [regex]::Match($ConfigPy, 'APP_VERSION\s*:\s*str\s*=\s*"([^"]+)"')
+$AppVersion = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "0.7.0" }
+Write-Host "==> Packaging BidGuard v$AppVersion for Windows x64..."
 
 if (-not $SkipFrontendBuild) {
     Write-Host "==> Building Frontend SPA..."
@@ -35,8 +43,9 @@ if ($LASTEXITCODE -ne 0) { throw "Icon generation failed" }
 
 Write-Host "==> Cleaning Previous Build & Release Outputs..."
 if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
-if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-if (Test-Path "$ZipPath.sha256") { Remove-Item -Force "$ZipPath.sha256" }
+foreach ($oldFile in @($ZipPath, "$ZipPath.sha256", $InstallerPath, "$InstallerPath.sha256")) {
+    if (Test-Path $oldFile) { Remove-Item -Force $oldFile }
+}
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
 Write-Host "==> Packaging BidGuard.exe with PyInstaller (--onedir)..."
@@ -70,8 +79,8 @@ if (-not (Test-Path $SelfTestJson)) {
     throw "Self-test JSON report missing at $SelfTestJson"
 }
 $SelfTestResult = Get-Content $SelfTestJson -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $SelfTestResult.ok) {
-    throw "BidGuard.exe self-test reported failure: $($SelfTestResult.error)"
+if (-not $SelfTestResult.ok -or -not $SelfTestResult.setup_gate_verified) {
+    throw "BidGuard.exe self-test reported failure: $($SelfTestResult | ConvertTo-Json -Compress)"
 }
 
 $BundledData = Join-Path $DistDir "data"
@@ -81,17 +90,20 @@ if (Test-Path $BundledData) {
 
 Write-Host "==> Writing Quick-Start Guide (使用说明.txt)..."
 $GuideLines = @(
-    "标书智检 (BidGuard) Windows 免安装独立版 使用说明",
-    "================================================",
-    "1. 请先将整个压缩包完整解压至任意本地目录（请勿直接在压缩包预览窗口双击运行）。",
-    "2. 双击 BidGuard.exe 启动工作台，系统会自动打开独立应用窗口或默认浏览器。",
-    "3. 首次使用请在工作台按 Ctrl + , 打开设置面板，填入大模型供应商 API Key 并绑定四角色模型。",
-    "4. 项目数据与本地配置保存在同级 data\\ 文件夹中；后续版本升级时保留原 data\\ 目录即可无缝继承历史项目与配置。"
+    "标书智检 (BidGuard v$AppVersion) Windows 独立桌面版 使用说明",
+    "========================================================",
+    "1. 绿色免安装版：请先将压缩包完整解压至任意本地目录，再双击 BidGuard.exe 启动（请勿在压缩包预览窗口直接双击）。",
+    "2. 安装版：双击 BidGuard-Setup-x64.exe 按向导安装（无需管理员权限），安装完成后可通过桌面快捷方式直接打开。",
+    "3. 首次启动（必填配置）：软件打开后将自动进入初始化配置页面，请依次完成：",
+    "   - 第一步「配置 API」：选择您的模型供应商（或自定义兼容网关），填写 Base URL 与 API Key，可一键拉取模型并测试连接；",
+    "   - 第二步「选择模型」：为主控规划、文本核查、视觉验图（可选）与报告总装绑定模型后，点击「完成配置并进入工作台」。",
+    "4. 数据存储：绿色版数据存于同级 data\ 目录；安装版数据存于 %LOCALAPPDATA%\BidGuard\data，升级重装均保留历史项目与配置。",
+    "5. 零环境依赖：软件已内置全部运行环境，无需额外安装 Python、Node.js 或运行库。"
 )
 $GuideText = ($GuideLines -join "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $DistDir "使用说明.txt"), $GuideText, [System.Text.UTF8Encoding]::new($true))
 
-Write-Host "==> Creating Release Zip Archive: $ZipPath"
+Write-Host "==> Creating Portable Release Zip Archive: $ZipPath"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
     $DistDir,
@@ -100,7 +112,55 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $true
 )
 
-$HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-[System.IO.File]::WriteAllText("$ZipPath.sha256", "$HashHex  BidGuard-Windows-x64.zip`n", [System.Text.UTF8Encoding]::new($false))
+$ZipHashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText("$ZipPath.sha256", "$ZipHashHex  BidGuard-Windows-x64.zip`n", [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "==> Windows standalone package built successfully: $ZipPath"
+# Build single-file Windows graphical installer (BidGuard-Setup-x64.exe) via Inno Setup 6
+$IsccExe = $null
+$IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+if ($IsccCmd) {
+    $IsccExe = $IsccCmd.Source
+}
+else {
+    foreach ($cand in @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+        "${env:LocalAppData}\Programs\Inno Setup 6\ISCC.exe"
+    )) {
+        if ($cand -and (Test-Path $cand)) {
+            $IsccExe = $cand
+            break
+        }
+    }
+}
+
+if ($IsccExe) {
+    Write-Host "==> Building Single-File Windows Installer via Inno Setup: $IsccExe"
+    $MarkerDir = Join-Path $Root "build\installer_marker"
+    New-Item -ItemType Directory -Force -Path $MarkerDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $MarkerDir ".installed"), "installed=$AppVersion`n", [System.Text.UTF8Encoding]::new($false))
+
+    # Ensure UTF-8 BOM on .iss so Inno Setup renders Chinese messages cleanly on any Windows locale
+    $IssSource = Join-Path $Root "packaging\bidguard.iss"
+    $IssBuilt = Join-Path $Root "build\bidguard.utf8bom.iss"
+    $IssText = Get-Content $IssSource -Raw -Encoding UTF8
+    [System.IO.File]::WriteAllText($IssBuilt, $IssText, [System.Text.UTF8Encoding]::new($true))
+
+    & $IsccExe "/DAppVersion=$AppVersion" $IssBuilt
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+    if (-not (Test-Path $InstallerPath)) {
+        throw "Expected installer executable not found at $InstallerPath"
+    }
+
+    $SetupHashHex = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText("$InstallerPath.sha256", "$SetupHashHex  BidGuard-Setup-x64.exe`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "==> Windows installer built successfully: $InstallerPath"
+}
+elseif ($RequireInstaller) {
+    throw "Inno Setup (ISCC.exe) not found, but -RequireInstaller was specified."
+}
+else {
+    Write-Warning "Inno Setup (ISCC.exe) not found; skipped BidGuard-Setup-x64.exe generation."
+}
+
+Write-Host "==> Windows standalone packages ready in $ReleaseDir"

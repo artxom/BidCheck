@@ -356,6 +356,7 @@ def build_html_report(
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{safe_title}</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%230A84FF'/%3E%3Crect x='17' y='13' width='30' height='38' rx='4' fill='%23fff'/%3E%3Crect x='22' y='19' width='15' height='3' rx='1.5' fill='%23C6DBFF'/%3E%3Crect x='22' y='25' width='20' height='3' rx='1.5' fill='%23C6DBFF'/%3E%3Ccircle cx='32' cy='38' r='8' fill='%2316A34A'/%3E%3Cpath d='M28 38l3 3 5-5.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
     <script>
       (() => {{
         try {{

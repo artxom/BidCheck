@@ -214,10 +214,14 @@ class LLMGateway:
         route = cfg.routes.get(role)
         if not route or not route.enabled:
             raise RuntimeError(f"角色「{role}」未启用（⌘,）")
+        if not route.model.strip():
+            raise RuntimeError(f"角色「{role}」尚未选择模型（⌘,）")
         prov_map = {p.id: p for p in cfg.providers}
         provider = prov_map.get(route.provider_id)
-        if not provider:
-            raise RuntimeError(f"未找到供应商：{route.provider_id}")
+        if not provider or not provider.enabled:
+            raise RuntimeError(f"未找到可用供应商：{route.provider_id}")
+        if not provider.base_url.strip():
+            raise RuntimeError(f"请先配置「{provider.name}」Base URL（⌘,）")
         if not provider.api_key.strip():
             raise RuntimeError(f"请先配置「{provider.name}」API Key（⌘,）")
         return provider, route

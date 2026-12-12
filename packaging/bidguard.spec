@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for BidGuard standalone Windows --onedir distribution."""
+"""PyInstaller spec for BidGuard zero-dependency Windows --onedir distribution."""
 
+import os
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
@@ -12,23 +14,44 @@ if not (FRONTEND_DIST / "index.html").exists():
 icon_path = ROOT / "build" / "bidguard.ico"
 
 pymupdf_datas, pymupdf_binaries, pymupdf_hidden = collect_all("pymupdf")
+pil_datas, pil_binaries, pil_hidden = collect_all("PIL")
 
 datas = [
     (str(FRONTEND_DIST), "frontend/dist"),
     *collect_data_files("docx"),
     *collect_data_files("certifi"),
     *pymupdf_datas,
+    *pil_datas,
 ]
+if icon_path.exists():
+    datas.append((str(icon_path), "."))
 
 binaries = [
     *pymupdf_binaries,
+    *pil_binaries,
 ]
+
+# Bundle Visual C++ runtime DLLs on Windows so clean machines without VC++ Redistributable launch cleanly
+if sys.platform == "win32":
+    vc_search_dirs = [
+        Path(sys.executable).resolve().parent,
+        Path(sys.base_prefix).resolve(),
+        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
+    ]
+    for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"):
+        for search_dir in vc_search_dirs:
+            candidate = search_dir / dll_name
+            if candidate.is_file():
+                binaries.append((str(candidate), "."))
+                break
 
 hiddenimports = [
     *collect_submodules("backend"),
     *collect_submodules("uvicorn"),
     *pymupdf_hidden,
+    *pil_hidden,
     "anyio._backends._asyncio",
+    "certifi",
     "multipart",
     "python_multipart",
     "httpx",
@@ -37,6 +60,11 @@ hiddenimports = [
     "lxml._elementpath",
     "openpyxl",
     "PIL.Image",
+    "PIL.JpegImagePlugin",
+    "PIL.PngImagePlugin",
+    "PIL.WebPImagePlugin",
+    "tkinter",
+    "tkinter.ttk",
 ]
 
 a = Analysis(
