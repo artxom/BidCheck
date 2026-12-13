@@ -8,6 +8,7 @@ import { MasterChatPane } from './components/MasterChatPane';
 import { InspectorPane, type InspectorTab } from './components/InspectorPane';
 import { SettingsModal } from './components/SettingsModal';
 import { SetupGate } from './components/SetupGate';
+import { resolveSetupStatus } from './utils/setupHelpers';
 import { Loader2 } from 'lucide-react';
 import type {
   AppSettings,
@@ -109,7 +110,7 @@ export const App: React.FC = () => {
     [loadOutline],
   );
 
-  const isConfigured = isSnapshot || Boolean(setupPayload?.setupStatus.is_configured);
+  const isConfigured = isSnapshot || Boolean(setupPayload?.setupStatus?.is_configured);
 
   const bootstrapWorkbench = useCallback(async () => {
     const sampleRes = await api.listWorkspaceSamples();
@@ -131,15 +132,20 @@ export const App: React.FC = () => {
     setSetupChecked(false);
     try {
       const settingsRes = await api.getSettings();
-      setCacheMb(settingsRes.storage.cache_mb);
+      const resolvedStatus = resolveSetupStatus(
+        settingsRes.setup_status,
+        settingsRes.settings,
+        settingsRes.roles,
+      );
+      setCacheMb(settingsRes.storage?.cache_mb ?? 0);
       setSetupPayload({
         settings: settingsRes.settings,
-        setupStatus: settingsRes.setup_status,
-        presets: settingsRes.presets,
-        roles: settingsRes.roles,
+        setupStatus: resolvedStatus,
+        presets: settingsRes.presets || [],
+        roles: settingsRes.roles || [],
       });
       setSetupChecked(true);
-      if (settingsRes.setup_status.is_configured) {
+      if (resolvedStatus.is_configured) {
         await bootstrapWorkbench();
       }
     } catch (err) {
@@ -475,7 +481,7 @@ export const App: React.FC = () => {
     );
   }
 
-  if (!isSnapshot && setupPayload && !setupPayload.setupStatus.is_configured) {
+  if (!isSnapshot && setupPayload && !setupPayload.setupStatus?.is_configured) {
     return (
       <SetupGate
         initialSettings={setupPayload.settings}

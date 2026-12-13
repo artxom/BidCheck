@@ -270,7 +270,7 @@ git log --oneline -n 5
      - 新增 `POST /api/settings/complete` 严格激活接口（未完善配置一律返回 `400`），`PUT /api/settings` 自动同步 `setup_status`（清空密钥或移除必填模型立即失效重新上锁），`/api/health` 返回 `configured` 状态；加固 `LLMGateway.resolve_role` 校验 `base_url` 与 `model`。
   2. **原生两步式强制初始化向导与重锁闭环（`frontend/src/components/SetupGate.tsx` / `ModelPicker.tsx` / `utils/setupHelpers.ts` / `SettingsModal.tsx` / `App.tsx`）**：
      - 首屏先查询 `/api/settings`（离线静态 HTML 报告快照模式不受影响），在 `setup_status.is_configured !== true` 时完全阻塞工作台渲染与快捷键，仅展示不可跳过的全屏两步配置门禁：第一步「配置 API」（8 家主流供应商预设 + 自定义兼容网关 + 实时 `/models` 模型同步 + 连通性测试）→ 第二步「选择模型」（四角色路由状态徽标、自动映射至已配密钥供应商、按推荐填充 / 主控同步至文本报告、视觉角色可选开关与缺模型防误解锁保护）；
-     - 抽离共享 `ModelPicker`（支持实时 `/models` 搜索、常用预设模型兜底与手动输入模型 ID）；若用户后续在设置面板清空密钥或破坏必填模型，保存后立即自动重新锁回配置门禁；新增内联 SVG 图标消除 `/favicon.ico` 404。
+     - 抽离共享 `ModelPicker`（支持实时 `/models` 搜索、常用预设模型兜底与手动输入模型 ID）；若用户后续在设置面板清空密钥或破坏必填模型，保存后立即自动重新锁回配置门禁；新增 `resolveSetupStatus` 兜底容错，防止旧版未重启后端缺失 `setup_status` 字段导致前端白屏；新增内联 SVG 图标消除 `/favicon.ico` 404。
   3. **Windows 零依赖打包与单文件安装程序升级（`launcher.py` / `packaging/bidguard.spec` / `packaging/bidguard.iss` / `scripts/build_windows.ps1` / `.github/workflows/release.yml`）**：
      - `packaging/bidguard.spec` 新增 `collect_all("PIL")`（确保 WebP/JPEG 编码器原生库完整打入）、显式捆绑 `vcruntime140.dll` / `vcruntime140_1.dll` / `msvcp140.dll`（无 VC++ 运行库的裸机 Windows 亦可直接运行）以及 `bidguard.ico` 与 `tkinter`；
      - 新增 Inno Setup 6 中文图形安装脚本 `packaging/bidguard.iss`，生成免管理员权限的单文件安装程序 `BidGuard-Setup-x64.exe`，通过 `.installed` 标记将用户数据持久化至 `%LOCALAPPDATA%\BidGuard\data`；

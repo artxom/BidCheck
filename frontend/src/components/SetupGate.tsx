@@ -33,6 +33,7 @@ import {
   evaluateLocalSetup,
   isProviderConfigured,
   isValidBaseUrl,
+  resolveSetupStatus,
 } from '../utils/setupHelpers';
 import { ModelPicker } from './ModelPicker';
 
@@ -297,9 +298,13 @@ export const SetupGate: React.FC<SetupGateProps> = ({
     setSubmitError('');
     try {
       const res = await api.completeSetup(settings);
-      onComplete(res.settings, res.setup_status);
+      const nextStatus = resolveSetupStatus(res.setup_status, res.settings, roles);
+      onComplete(res.settings, nextStatus);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '保存配置失败');
+      const msg = err instanceof Error ? err.message : '保存配置失败';
+      setSubmitError(
+        msg.includes('Not Found') ? '本地后端版本较旧，请重启 ./run.sh 后重试' : msg,
+      );
     } finally {
       setSubmitting(false);
     }

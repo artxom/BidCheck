@@ -23,7 +23,11 @@ import type {
   RoleRouteConfig,
   SetupStatus,
 } from '../types';
-import { evaluateLocalSetup, isProviderConfigured } from '../utils/setupHelpers';
+import {
+  evaluateLocalSetup,
+  isProviderConfigured,
+  resolveSetupStatus,
+} from '../utils/setupHelpers';
 import { ModelPicker } from './ModelPicker';
 
 interface SettingsModalProps {
@@ -194,9 +198,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setup_completed: evaluation.canComplete ? true : false,
       };
       const res = await api.saveSettings(payload);
+      const nextStatus = resolveSetupStatus(res.setup_status, res.settings, roles);
       setSettings(res.settings);
-      onSettingsSaved?.(res.settings, res.setup_status);
-      if (!res.setup_status.is_configured) {
+      onSettingsSaved?.(res.settings, nextStatus);
+      if (!nextStatus.is_configured) {
         onClose();
         return;
       }

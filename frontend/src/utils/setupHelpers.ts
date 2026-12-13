@@ -5,6 +5,7 @@ import type {
   RemoteModelInfo,
   RoleDefinition,
   RoleRouteConfig,
+  SetupStatus,
 } from '../types';
 
 export const REQUIRED_ROLE_KEYS = ['master', 'text_worker', 'report_assembler'] as const;
@@ -138,6 +139,27 @@ export function evaluateLocalSetup(
     configuredProviders,
     missingRoles,
     roleReadiness,
+  };
+}
+
+export function resolveSetupStatus(
+  rawStatus: SetupStatus | undefined | null,
+  settings: AppSettings,
+  roles: RoleDefinition[],
+): SetupStatus {
+  if (rawStatus && typeof rawStatus.is_configured === 'boolean') {
+    return rawStatus;
+  }
+  const ev = evaluateLocalSetup(settings, roles);
+  const completed = Boolean(ev.canComplete && settings.setup_completed !== false);
+  return {
+    is_configured: completed,
+    has_api_key: ev.hasApiKey,
+    models_configured: ev.modelsConfigured,
+    setup_completed: completed,
+    configured_provider_ids: ev.configuredProviders.map((p) => p.id),
+    missing_roles: ev.missingRoles.map((r) => r.role),
+    issues: ev.missingRoles.map((r) => `${r.label}：${r.reason}`),
   };
 }
 
