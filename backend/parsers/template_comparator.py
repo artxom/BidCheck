@@ -12,8 +12,6 @@ from backend.parsers.models import (
     DocumentAST,
     EmbeddedSpreadsheet,
     EmbeddedSpreadsheetSheet,
-    SectionNode,
-    TableBlock,
     TemplateFormatComparison,
     TemplateFormatDiff,
 )
@@ -111,7 +109,12 @@ def _is_pure_scoring_rubric_sheet(xls: EmbeddedSpreadsheet, sheet: EmbeddedSprea
         return False
     hdr_blob = " ".join(sheet.headers)
     has_scoring_sheet_name = any(k in sheet_name for k in SCORING_ONLY_HINTS)
-    has_scoring_cols = ("分值" in hdr_blob or "权重" in hdr_blob) and ("评分" in hdr_blob or "指标" in hdr_blob)
+    has_template_hdr = any(k in hdr_blob for k in ("单价", "合价", "总价", "报价", "数量", "税率", "偏离"))
+    has_scoring_cols = (
+        not has_template_hdr
+        and any(k in hdr_blob for k in ("分值", "权重", "满分", "配分", "得分"))
+        and any(k in hdr_blob for k in ("评分", "评审", "指标", "标准", "细则", "维度", "评标"))
+    )
     if has_scoring_sheet_name or has_scoring_cols:
         return True
     title_blob = f"{xls.filename} {xls.context_text} {xls.breadcrumb}"
@@ -455,9 +458,15 @@ def compare_embedded_excel_formats(
                 )
 
     candidates = _collect_response_candidates(response_ast)
-    comparisons: list[TemplateFormatComparison] = []
-    findings: list[DeterministicFinding] = []
-    comp_counter = 0
+    ordered_tasks: list[
+        tuple[
+            Literal["parse_error", "sheet"],
+            EmbeddedSpreadsheet,
+            EmbeddedSpreadsheetSheet | None,
+            list[str],
+            list[str],
+        ]
+    ] = []
 
     for xls in tender_ast.embedded_spreadsheets:
         xls_lot_blob = f"{xls.breadcrumb or ''} {xls.context_text or ''} {xls.filename or ''}".upper()
@@ -466,8 +475,51 @@ def compare_embedded_excel_formats(
 
         # Surface unparseable embedded spreadsheets so they are never silently ignored
         if not xls.sheets and xls.parse_error:
-            comp_counter += 1
-            comp_id = f"tpl_{comp_counter:03d}"
+            ordered_tasks.append(("parse_error", xls, None, [], []))
+            continue
+
+        for sheet in xls.sheets:
+            if other_lot_prefixes and any(op in (sheet.sheet_name or "").upper() for op in other_lot_prefixes):
+                continue
+            if sheet.col_count < 2 or _is_pure_scoring_rubric_sheet(xls, sheet):
+                continue
+            t_logical = _logical_headers(sheet.headers)
+            t_non_empty = [h for h in t_logical if h.strip()]
+            t_row_labels = _extract_fixed_row_labels(sheet.rows, sheet.header_row_idx)
+            ordered_tasks.append(("sheet", xls, sheet, t_non_empty, t_row_labels))
+
+    # Global greedy highest-similarity-first one-to-one assignment:
+    # each response candidate table/sheet can satisfy at most one tender template sheet.
+    match_threshold = 0.28
+    sim_matrix: dict[tuple[int, int], float] = {}
+    eligible_pairs: list[tuple[float, int, int]] = []
+    for task_idx, (kind, xls, sheet, t_non_empty, t_row_labels) in enumerate(ordered_tasks):
+        if kind != "sheet" or sheet is None:
+            continue
+        for cand_idx, cand in enumerate(candidates):
+            sim = _score_candidate_match(xls, sheet, t_non_empty, t_row_labels, cand)
+            sim_matrix[(task_idx, cand_idx)] = sim
+            if sim >= match_threshold:
+                eligible_pairs.append((sim, task_idx, cand_idx))
+
+    eligible_pairs.sort(key=lambda pair: (-pair[0], pair[1], pair[2]))
+    assigned_match: dict[int, tuple[int, float]] = {}
+    claimed_candidates: set[int] = set()
+    for sim, task_idx, cand_idx in eligible_pairs:
+        if task_idx in assigned_match or cand_idx in claimed_candidates:
+            continue
+        assigned_match[task_idx] = (cand_idx, sim)
+        claimed_candidates.add(cand_idx)
+
+    comparisons: list[TemplateFormatComparison] = []
+    findings: list[DeterministicFinding] = []
+    comp_counter = 0
+
+    for task_idx, (kind, xls, sheet, t_non_empty, _t_row_labels) in enumerate(ordered_tasks):
+        comp_counter += 1
+        comp_id = f"tpl_{comp_counter:03d}"
+
+        if kind == "parse_error" or sheet is None:
             err_msg = f"招标内嵌 Excel 附件《{xls.filename}》未能正常解析（{xls.parse_error}），请人工核对格式。"
             comp = TemplateFormatComparison(
                 comparison_id=comp_id,
@@ -503,91 +555,81 @@ def compare_embedded_excel_formats(
             )
             continue
 
-        for sheet in xls.sheets:
-            if other_lot_prefixes and any(op in (sheet.sheet_name or "").upper() for op in other_lot_prefixes):
-                continue
-            if sheet.col_count < 2 or _is_pure_scoring_rubric_sheet(xls, sheet):
-                continue
-
-            comp_counter += 1
-            comp_id = f"tpl_{comp_counter:03d}"
-            t_logical = _logical_headers(sheet.headers)
-            t_non_empty = [h for h in t_logical if h.strip()]
-            t_row_labels = _extract_fixed_row_labels(sheet.rows, sheet.header_row_idx)
-
-            best_cand: _CandidateResponseTable | None = None
-            best_sim = 0.0
-            for cand in candidates:
-                sim = _score_candidate_match(xls, sheet, t_non_empty, t_row_labels, cand)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_cand = cand
-
-            if best_cand is not None and best_sim >= 0.28:
-                comp = _compare_headers_and_structure(xls, sheet, best_cand, best_sim, comp_id)
-            else:
-                is_fatal_tpl = any(
-                    k in f"{xls.filename} {sheet.sheet_name} {xls.context_text} {xls.breadcrumb}"
-                    for k in FATAL_TEMPLATE_HINTS
-                )
-                miss_sev: Literal["fatal", "warning"] = "fatal" if is_fatal_tpl else "warning"
-                comp = TemplateFormatComparison(
-                    comparison_id=comp_id,
-                    tender_attachment_id=xls.attachment_id,
-                    tender_filename=xls.filename,
-                    tender_sheet_name=sheet.sheet_name,
-                    tender_section=xls.breadcrumb or xls.context_text,
-                    tender_headers=t_non_empty,
-                    tender_row_count=sheet.row_count,
-                    tender_col_count=len(t_non_empty),
-                    matched=False,
-                    match_source="none",
-                    status="missing",
-                    similarity_score=round(best_sim, 3),
-                    diffs=[
-                        TemplateFormatDiff(
-                            diff_type="missing_table",
-                            severity=miss_sev,
-                            message=(
-                                f"未在响应文件中匹配到与招标 Excel 附件《{xls.filename} / {sheet.sheet_name}》"
-                                f"（表头：{'、'.join(t_non_empty[:6])}）对应的表格或内嵌表。"
-                            ),
-                        )
-                    ],
-                    summary=f"响应文件未找到招标 Excel 模板《{xls.filename} / {sheet.sheet_name}》对应内容。",
-                )
-
-            comparisons.append(comp)
-
-            if comp.status != "consistent":
-                top_sev: Literal["fatal", "warning", "info"] = (
-                    "fatal"
-                    if any(d.severity == "fatal" for d in comp.diffs)
-                    else ("warning" if any(d.severity == "warning" for d in comp.diffs) else "info")
-                )
-                findings.append(
-                    DeterministicFinding(
-                        finding_id=f"det_tpl_{comp_counter:03d}",
-                        rule_type="template_format_mismatch",
-                        severity=top_sev,
-                        title=(
-                            f"未匹配招标 Excel 模板《{comp.tender_filename} / {comp.tender_sheet_name}》"
-                            if comp.status == "missing"
-                            else f"Excel 模板格式不一致：《{comp.tender_filename} / {comp.tender_sheet_name}》"
+        match_info = assigned_match.get(task_idx)
+        if match_info is not None:
+            cand_idx, best_sim = match_info
+            comp = _compare_headers_and_structure(xls, sheet, candidates[cand_idx], best_sim, comp_id)
+        else:
+            best_unclaimed_sim = max(
+                (
+                    sim_matrix.get((task_idx, ci), 0.0)
+                    for ci in range(len(candidates))
+                    if ci not in claimed_candidates
+                ),
+                default=0.0,
+            )
+            is_fatal_tpl = any(
+                k in f"{xls.filename} {sheet.sheet_name} {xls.context_text} {xls.breadcrumb}"
+                for k in FATAL_TEMPLATE_HINTS
+            )
+            miss_sev: Literal["fatal", "warning"] = "fatal" if is_fatal_tpl else "warning"
+            comp = TemplateFormatComparison(
+                comparison_id=comp_id,
+                tender_attachment_id=xls.attachment_id,
+                tender_filename=xls.filename,
+                tender_sheet_name=sheet.sheet_name,
+                tender_section=xls.breadcrumb or xls.context_text,
+                tender_headers=t_non_empty,
+                tender_row_count=sheet.row_count,
+                tender_col_count=len(t_non_empty),
+                matched=False,
+                match_source="none",
+                status="missing",
+                similarity_score=round(best_unclaimed_sim, 3),
+                diffs=[
+                    TemplateFormatDiff(
+                        diff_type="missing_table",
+                        severity=miss_sev,
+                        message=(
+                            f"未在响应文件中匹配到与招标 Excel 附件《{xls.filename} / {sheet.sheet_name}》"
+                            f"（表头：{'、'.join(t_non_empty[:6])}）对应的表格或内嵌表。"
                         ),
-                        detail=comp.summary,
-                        section_id=comp.response_section_id or "sec_0000",
-                        breadcrumb=comp.response_breadcrumb or "全篇模板比对",
-                        page_hint=comp.response_page_hint or "未定位",
-                        snippet=(
-                            f"招标列：[{' | '.join(comp.tender_headers[:8])}]"
-                            + (
-                                f" vs 投标列：[{' | '.join(comp.response_headers[:8])}]"
-                                if comp.response_headers
-                                else ""
-                            )
-                        )[:220],
                     )
+                ],
+                summary=f"响应文件未找到招标 Excel 模板《{xls.filename} / {sheet.sheet_name}》对应内容。",
+            )
+
+        comparisons.append(comp)
+
+        if comp.status != "consistent":
+            top_sev: Literal["fatal", "warning", "info"] = (
+                "fatal"
+                if any(d.severity == "fatal" for d in comp.diffs)
+                else ("warning" if any(d.severity == "warning" for d in comp.diffs) else "info")
+            )
+            findings.append(
+                DeterministicFinding(
+                    finding_id=f"det_tpl_{comp_counter:03d}",
+                    rule_type="template_format_mismatch",
+                    severity=top_sev,
+                    title=(
+                        f"未匹配招标 Excel 模板《{comp.tender_filename} / {comp.tender_sheet_name}》"
+                        if comp.status == "missing"
+                        else f"Excel 模板格式不一致：《{comp.tender_filename} / {comp.tender_sheet_name}》"
+                    ),
+                    detail=comp.summary,
+                    section_id=comp.response_section_id or "sec_0000",
+                    breadcrumb=comp.response_breadcrumb or "全篇模板比对",
+                    page_hint=comp.response_page_hint or "未定位",
+                    snippet=(
+                        f"招标列：[{' | '.join(comp.tender_headers[:8])}]"
+                        + (
+                            f" vs 投标列：[{' | '.join(comp.response_headers[:8])}]"
+                            if comp.response_headers
+                            else ""
+                        )
+                    )[:220],
                 )
+            )
 
     return comparisons, findings

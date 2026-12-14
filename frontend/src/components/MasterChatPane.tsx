@@ -563,9 +563,12 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
           </div>
         ) : (
           <div className="space-y-3.5">
-            {project.messages.map((m: ChatMessage) => {
+            {project.messages.map((m: ChatMessage, msgIdx: number) => {
               const isUser = m.role === 'user';
               const hasReport = Boolean(project.report) || project.stage === 'completed';
+              const hasNewerPlan = project.messages
+                .slice(msgIdx + 1)
+                .some((later) => later.msg_type === 'plan_card');
               return (
                 <div key={m.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
                   <div
@@ -582,6 +585,29 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
                     ) : (
                       <LiteMarkdown text={m.content} />
                     )}
+
+                    {/* Inline Replan Action Bar (after uploading/removing scoring table on an existing plan) */}
+                    {m.msg_type === 'text' &&
+                      Boolean(m.meta?.offer_replan) &&
+                      !readOnly &&
+                      project.tender_doc &&
+                      project.response_doc && (
+                        <div className="mt-2.5 pt-2.5 border-t border-black/[0.07] dark:border-white/[0.08] flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() => onTriggerPlan(project.target_lot || undefined)}
+                            className={`h-[27px] px-3 rounded-[6px] disabled:opacity-45 text-[12px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] ${
+                              hasNewerPlan
+                                ? 'macos-btn-secondary text-[#1D1D1F] dark:text-[#F5F5F7]'
+                                : 'macos-btn-primary'
+                            }`}
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>重新规划</span>
+                          </button>
+                        </div>
+                      )}
 
                     {/* Inline Precheck Action Bar (0-Token local parse gate) */}
                     {m.msg_type === 'precheck_card' && (() => {

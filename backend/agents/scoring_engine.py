@@ -285,19 +285,36 @@ def extract_tender_scoring_candidates(
                 eff_hdrs = tbl.headers
             table_headers_cache[tbl.table_id] = (h_idx, eff_hdrs)
             hdr_blob = " ".join(eff_hdrs)
-            if ("分值" in hdr_blob or "权重" in hdr_blob or "满分" in hdr_blob) and (
-                "评分" in hdr_blob or "指标" in hdr_blob or "标准" in hdr_blob
+            if (
+                any(k in hdr_blob for k in ("分值", "权重", "满分", "配分", "得分"))
+                and any(k in hdr_blob for k in ("评分", "评审", "指标", "标准", "细则", "维度", "评标"))
             ):
                 table_matches = True
 
         xls_matches = False
         for xid in sec.embedded_spreadsheets:
             xobj = xls_by_id.get(xid)
-            if xobj and any(
-                h in f"{xobj.filename} {xobj.context_text} {' '.join(sh.sheet_name for sh in xobj.sheets)}"
-                for h in SCORING_SECTION_HINTS
-            ):
+            if not xobj:
+                continue
+            xls_meta_blob = f"{xobj.filename} {xobj.context_text} {' '.join(sh.sheet_name for sh in xobj.sheets)}"
+            if any(h in xls_meta_blob for h in SCORING_SECTION_HINTS):
                 xls_matches = True
+                break
+            for sh in xobj.sheets:
+                sh_hdr_blob = " ".join(sh.headers)
+                sh_banner_blob = " ".join(
+                    c.strip()
+                    for r in sh.rows[: sh.header_row_idx]
+                    for c in r
+                    if c.strip()
+                )
+                if any(h in sh_banner_blob for h in SCORING_SECTION_HINTS) or (
+                    any(k in sh_hdr_blob for k in ("分值", "权重", "满分", "配分", "得分"))
+                    and any(k in sh_hdr_blob for k in ("评分", "评审", "指标", "标准", "细则", "维度", "评标"))
+                ):
+                    xls_matches = True
+                    break
+            if xls_matches:
                 break
 
         if not (sec_matches or table_matches or xls_matches):
@@ -317,7 +334,7 @@ def extract_tender_scoring_candidates(
         for xid in sec.embedded_spreadsheets:
             xobj = xls_by_id.get(xid)
             if xobj:
-                for sh in xobj.sheets[:4]:
+                for sh in xobj.sheets[:6]:
                     sec_lines.append(
                         f"\n[内嵌评分Excel {xobj.filename} / {sh.sheet_name}]:\n{sh.markdown[:7000]}"
                     )
@@ -342,7 +359,12 @@ def _build_plan_from_det_rows(
     source: Literal["uploaded_excel", "tender_extracted"],
     source_note: str,
 ) -> ScoringPlan:
-    """Convert deterministically extracted scoring rows into a clean dual-table ScoringPlan."""
+    """Convert deterministically extracted scoring rows into a clean dual-table ScoringPlan.
+
+    Preserves explicit fractional weights (0 < weight < 1.0) without double-weighting,
+    supporting raw-100 weighted tables, weight-only tables, already-weighted tables,
+    merged dimension-level weight tables, and direct-points tables.
+    """
     dim_buckets: dict[str, list[dict[str, Any]]] = {
         "technical": [],
         "commercial": [],
@@ -373,25 +395,174 @@ def _build_plan_from_det_rows(
         ("other", "DIM-OTHER", "其他评分"),
     ]
 
+    def _has_frac_wt(row: dict[str, Any]) -> bool:
+        wt = row.get("weight")
+        return wt is not None and 0.0 < float(wt) < 1.0
+
+    wt_rows = [r for r in det_rows if _has_frac_wt(r)]
+    use_merged_dim_weights = False
+    merged_bucket_already_weighted = False
+    rows_already_weighted = False
+
+    if wt_rows:
+        naive_wt_sum = sum(float(r["weight"]) for r in wt_rows)
+        per_bucket_single_wt: dict[str, float] = {}
+        has_multi_row_merged_wt = False
+        for dtype, _, _ in dim_order:
+            b = dim_buckets[dtype]
+            if not b:
+                continue
+            b_wts = [round(float(r["weight"]), 4) for r in b if _has_frac_wt(r)]
+            if b_wts and len(b_wts) == len(b) and len(set(b_wts)) == 1:
+                per_bucket_single_wt[dtype] = b_wts[0]
+                if len(b) >= 2:
+                    has_multi_row_merged_wt = True
+
+        distinct_wt_sum = sum(per_bucket_single_wt.values())
+        if (
+            has_multi_row_merged_wt
+            and naive_wt_sum > 1.15
+            and 0.85 <= distinct_wt_sum <= 1.15
+        ):
+            use_merged_dim_weights = True
+            bucket_raw_sums = [
+                sum(float(r["max_score"]) for r in dim_buckets[dt])
+                for dt in per_bucket_single_wt
+            ]
+            merged_bucket_already_weighted = (
+                85.0 <= sum(bucket_raw_sums) <= 115.0
+                and all(
+                    abs(sum(float(r["max_score"]) for r in dim_buckets[dt]) - w_b * 100.0) <= 3.0
+                    for dt, w_b in per_bucket_single_wt.items()
+                )
+            )
+        else:
+            sum_wt = naive_wt_sum
+            sum_sc = sum(float(r["max_score"]) for r in wt_rows)
+            no_explicit_scores = all(not r.get("has_explicit_score", True) for r in wt_rows)
+            scores_match_weighted_100 = (
+                0.85 <= sum_wt <= 1.15
+                and 85.0 <= sum_sc <= 115.0
+                and all(abs(float(r["max_score"]) - float(r["weight"]) * 100.0) <= 3.0 for r in wt_rows)
+            )
+            rows_already_weighted = no_explicit_scores or scores_match_weighted_100
+
     for dtype, dim_id, dim_name in dim_order:
         bucket = dim_buckets[dtype]
         if not bucket:
             continue
+
+        # Pair each emitted criterion row with its resolved max_score
+        crit_rows_with_scores: list[tuple[dict[str, Any], float]] = []
         raw_sum = round(sum(float(r["max_score"]) for r in bucket), 2)
+
+        if not wt_rows:
+            dim_raw = raw_sum
+            dim_weight = 1.0
+            dim_w_max = raw_sum
+            crit_rows_with_scores = [(r, round(float(r["max_score"]), 2)) for r in bucket]
+        elif use_merged_dim_weights and all(_has_frac_wt(r) for r in bucket):
+            w_b = round(float(bucket[0]["weight"]), 4)
+            if merged_bucket_already_weighted:
+                if len(bucket) == 1:
+                    dim_w_max = raw_sum
+                    dim_raw = round(dim_w_max / w_b, 2)
+                    dim_weight = w_b
+                    crit_rows_with_scores = [(bucket[0], dim_raw)]
+                else:
+                    dim_raw = raw_sum
+                    dim_w_max = raw_sum
+                    dim_weight = 1.0
+                    crit_rows_with_scores = [(r, round(float(r["max_score"]), 2)) for r in bucket]
+            elif len(bucket) == 1 and not bucket[0].get("has_explicit_score", True):
+                dim_w_max = round(w_b * 100.0, 2)
+                dim_raw = 100.0
+                dim_weight = w_b
+                crit_rows_with_scores = [(bucket[0], dim_raw)]
+            else:
+                dim_raw = raw_sum
+                dim_weight = w_b
+                dim_w_max = round(dim_raw * dim_weight, 2)
+                crit_rows_with_scores = [(r, round(float(r["max_score"]), 2)) for r in bucket]
+        else:
+            b_wt_items = [r for r in bucket if _has_frac_wt(r)]
+            b_unwt_items = [r for r in bucket if not _has_frac_wt(r)]
+
+            if len(b_wt_items) == 1 and len(b_unwt_items) >= 2:
+                # 1 summary weighted row + N detailed child rows in the same dimension (prevent double-counting)
+                sum_row = b_wt_items[0]
+                wt = round(float(sum_row["weight"]), 4)
+                cell_sc = float(sum_row["max_score"])
+                dim_w_max = round(cell_sc, 2) if rows_already_weighted else round(cell_sc * wt, 2)
+                dim_raw = round(sum(float(r["max_score"]) for r in b_unwt_items), 2)
+                if dim_raw > 0 and abs(dim_w_max - dim_raw) > 0.5:
+                    dim_weight = round(dim_w_max / dim_raw, 4)
+                else:
+                    dim_w_max = dim_raw
+                    dim_weight = 1.0
+                crit_rows_with_scores = [(r, round(float(r["max_score"]), 2)) for r in b_unwt_items]
+            else:
+                row_specs: list[tuple[dict[str, Any], float, float, float]] = []
+                for r in bucket:
+                    if _has_frac_wt(r):
+                        wt = round(float(r["weight"]), 4)
+                        cell_sc = float(r["max_score"])
+                        if rows_already_weighted:
+                            r_w_max = round(cell_sc, 2)
+                            r_raw = round(r_w_max / wt, 2)
+                        else:
+                            r_raw = round(cell_sc, 2)
+                            r_w_max = round(r_raw * wt, 2)
+                        row_specs.append((r, r_raw, r_w_max, wt))
+                    else:
+                        sc = round(float(r["max_score"]), 2)
+                        row_specs.append((r, sc, sc, 1.0))
+
+                if len(row_specs) == 1:
+                    r0, dim_raw, dim_w_max, dim_weight = row_specs[0]
+                    crit_rows_with_scores = [(r0, dim_raw)]
+                else:
+                    bucket_w_max = round(sum(rw for _, _, rw, _ in row_specs), 2)
+                    all_frac = all(_has_frac_wt(r) for r in bucket)
+                    bucket_wt_sum = round(sum(wt for _, _, _, wt in row_specs), 4) if all_frac else 1.0
+                    if all_frac and 0.01 <= bucket_wt_sum < 0.999 and bucket_w_max > 0:
+                        dim_weight = bucket_wt_sum
+                        dim_w_max = bucket_w_max
+                        dim_raw = round(bucket_w_max / bucket_wt_sum, 2)
+                        rem = dim_raw
+                        for idx_r, (r_obj, _rr, rw, _wt) in enumerate(row_specs):
+                            if idx_r == len(row_specs) - 1:
+                                alloc = round(max(0.1, rem), 2)
+                            else:
+                                alloc = round(dim_raw * (rw / bucket_w_max), 2)
+                                rem = round(rem - alloc, 2)
+                            crit_rows_with_scores.append((r_obj, alloc))
+                    else:
+                        dim_raw = bucket_w_max
+                        dim_w_max = bucket_w_max
+                        dim_weight = 1.0
+                        crit_rows_with_scores = [(r_obj, round(rw, 2)) for r_obj, _, rw, _ in row_specs]
+
+        is_dim_weighted = 0.01 <= dim_weight < 0.999 and abs(dim_raw - dim_w_max) > 0.5
+        dim_desc = (
+            f"共 {len(crit_rows_with_scores)} 项，原始满分 {dim_raw:g} 分 × {int(round(dim_weight * 100))}% = {dim_w_max:g} 分"
+            if is_dim_weighted
+            else f"共 {len(crit_rows_with_scores)} 项，合计 {dim_w_max:g} 分"
+        )
         dimensions.append(
             OverallScoringDimension(
                 dim_id=dim_id,
                 name=dim_name,
                 dim_type=dtype,
-                raw_max_score=raw_sum,
-                weight=1.0,
-                weighted_max_score=raw_sum,
-                description=f"共 {len(bucket)} 项，合计 {raw_sum:g} 分",
+                raw_max_score=dim_raw,
+                weight=dim_weight,
+                weighted_max_score=dim_w_max,
+                description=dim_desc,
                 evaluable_from_bid=dtype not in ("price", "poc"),
                 linked_table="technical" if dtype == "technical" else "overall",
             )
         )
-        for r in bucket:
+        for r, crit_max_score in crit_rows_with_scores:
             if dtype == "technical":
                 tech_idx += 1
                 cid = f"SC-T{tech_idx:02d}"
@@ -413,7 +584,7 @@ def _build_plan_from_det_rows(
                     dim_type=dtype,
                     category=r.get("category") or dim_name,
                     title=title,
-                    max_score=round(float(r["max_score"]), 2),
+                    max_score=round(crit_max_score, 2),
                     scoring_rules=rules or f"对照招标要求评估「{title}」响应质量与完整性。",
                     tender_source=r.get("tender_source", source_note),
                     search_keywords=kws or [title],
@@ -422,13 +593,17 @@ def _build_plan_from_det_rows(
                 )
             )
 
+    is_weighted = any(
+        0.01 <= d.weight < 0.999 and abs(d.raw_max_score - d.weighted_max_score) > 0.5
+        for d in dimensions
+    )
     total_max = round(sum(d.weighted_max_score for d in dimensions), 2) or 100.0
     tech_max = round(sum(c.max_score for c in criteria if c.table_type == "technical"), 2)
     return ScoringPlan(
         source=source,
         source_label=SCORING_SOURCE_LABELS[source],
         source_note=source_note,
-        scoring_mode="direct_points",
+        scoring_mode="weighted" if is_weighted else "direct_points",
         total_max_score=total_max,
         technical_max_score=tech_max,
         overall_dimensions=dimensions,
@@ -819,10 +994,11 @@ def _build_plan_from_uploaded_workbook_fallback(
     xls: EmbeddedSpreadsheet,
     tender_ast: DocumentAST,
 ) -> ScoringPlan:
-    """Smart deterministic fallback for uploaded multi-sheet scoring Excel (e.g. 总评分表 + 技术评分表)."""
+    """Smart deterministic fallback for uploaded multi-sheet scoring Excel (e.g. 总评分表 + 技术评分表 + 商务评分表)."""
     overall_sheet_rows: list[dict[str, Any]] = []
     tech_sheet_rows: list[dict[str, Any]] = []
-    other_sheet_rows: list[dict[str, Any]] = []
+    other_sheet_groups: list[tuple[str, list[dict[str, Any]]]] = []
+    parsed_sheet_names: list[str] = []
 
     for sh in xls.sheets:
         rows_found = _extract_rows_from_table_grid(
@@ -830,18 +1006,24 @@ def _build_plan_from_uploaded_workbook_fallback(
         )
         if not rows_found:
             continue
+        parsed_sheet_names.append(sh.sheet_name)
         sname = sh.sheet_name
+        sname_low = sname.lower()
         has_weights = any(r.get("weight") is not None and 0 < r["weight"] < 1.0 for r in rows_found)
-        if ("总" in sname or "汇总" in sname or has_weights) and "技术" not in sname:
+        is_specific_subsheet = any(
+            k in sname_low for k in ("技术", "商务", "资信", "报价", "价格", "poc", "演示")
+        )
+        if ("总" in sname or "汇总" in sname or (has_weights and not is_specific_subsheet)) and "技术" not in sname:
             overall_sheet_rows.extend(rows_found)
         elif "技术" in sname:
             tech_sheet_rows.extend(rows_found)
         else:
-            other_sheet_rows.extend(rows_found)
+            other_sheet_groups.append((sname, rows_found))
 
-    # Case 1: Dual-sheet weighted workbook (总评分表 + 技术评分表)
-    if overall_sheet_rows and tech_sheet_rows:
+    # Case 1: Multi-sheet workbook (总评分表 + 技术评分表 and/or 商务评分表/其他子表)
+    if overall_sheet_rows and (tech_sheet_rows or other_sheet_groups):
         dimensions: list[OverallScoringDimension] = []
+        overall_row_by_dim_id: dict[str, dict[str, Any]] = {}
         criteria: list[ScoringCriterionItem] = []
         tech_dim_id = "DIM-TECH"
         t_idx = 0
@@ -869,7 +1051,7 @@ def _build_plan_from_uploaded_workbook_fallback(
                 weight = round(float(wt), 4)
                 if overall_scores_already_weighted:
                     w_max = round(cell_score, 2)
-                    raw_max = 100.0
+                    raw_max = round(w_max / weight, 2)
                 else:
                     raw_max = round(cell_score, 2)
                     w_max = round(raw_max * weight, 2)
@@ -877,7 +1059,11 @@ def _build_plan_from_uploaded_workbook_fallback(
                 raw_max = round(cell_score, 2)
                 w_max = raw_max
                 weight = 1.0
-            did = f"DIM-{dtype.upper()}-{idx}" if dtype != "technical" else tech_dim_id
+            did = (
+                tech_dim_id
+                if (dtype == "technical" and tech_dim_id not in overall_row_by_dim_id)
+                else f"DIM-{dtype.upper()}-{idx}"
+            )
             dimensions.append(
                 OverallScoringDimension(
                     dim_id=did,
@@ -891,94 +1077,188 @@ def _build_plan_from_uploaded_workbook_fallback(
                     linked_table="technical" if dtype == "technical" else "overall",
                 )
             )
-            if dtype != "technical":
+            overall_row_by_dim_id[did] = row
+
+        def _append_detailed_criterion(dim: OverallScoringDimension, r: dict[str, Any]) -> None:
+            nonlocal t_idx, o_idx
+            title = r["title"]
+            rules = r.get("scoring_rules", "")
+            kws = [w for w in re.split(r"[\s、，,：:（）()]+", title) if len(w) >= 2][:5]
+            if dim.dim_type == "technical":
+                t_idx += 1
+                cid = f"SC-T{t_idx:02d}"
+                tbl_type: Literal["technical", "overall"] = "technical"
+                default_cat = "技术方案"
+            else:
+                o_idx += 1
+                cid = f"SC-O{o_idx:02d}"
+                tbl_type = "overall"
+                default_cat = dim.name
+            req_v = any(k in f"{title} {rules}".lower() for k in VISION_HINTS) and dim.dim_type == "commercial"
+            criteria.append(
+                ScoringCriterionItem(
+                    criterion_id=cid,
+                    order_index=len(criteria),
+                    table_type=tbl_type,
+                    dimension_id=dim.dim_id,
+                    dim_type=dim.dim_type,
+                    category=r.get("category") or default_cat,
+                    title=title,
+                    max_score=round(float(r["max_score"]), 2),
+                    scoring_rules=rules or f"依据独立评分表评审「{title}」。",
+                    tender_source=r.get("tender_source", xls.filename),
+                    search_keywords=kws or [title],
+                    requires_vision=req_v,
+                    evaluable_from_bid=dim.dim_type not in ("price", "poc"),
+                )
+            )
+
+        detailed_dim_ids: set[str] = set()
+
+        # Attach 技术评分表 items to DIM-TECH without double-counting
+        if tech_sheet_rows:
+            tech_dim = next((d for d in dimensions if d.dim_type == "technical"), None)
+            if tech_dim is None:
+                tech_raw = round(sum(float(r["max_score"]) for r in tech_sheet_rows), 2)
+                tech_dim = OverallScoringDimension(
+                    dim_id=tech_dim_id,
+                    name="技术评分",
+                    dim_type="technical",
+                    raw_max_score=tech_raw,
+                    weight=1.0,
+                    weighted_max_score=tech_raw,
+                    description="技术评分表",
+                    evaluable_from_bid=True,
+                    linked_table="technical",
+                )
+                dimensions.insert(0, tech_dim)
+            for r in tech_sheet_rows:
+                _append_detailed_criterion(tech_dim, r)
+            detailed_dim_ids.add(tech_dim.dim_id)
+
+        # Attach any additional sub-sheets (e.g. 商务评分表 / POC评分表 / 资信评分表) to matching overall dimensions
+        def _clean_sheet_stem(sname: str) -> str:
+            return re.sub(r"(评分标准表|评分细则表|评分标准|评分细则|评分表|评价表|评审表|明细表|评分|表)$", "", sname).strip()
+
+        for other_sname, other_rows in other_sheet_groups:
+            sheet_dtype = _infer_dim_type(other_sname)
+            if sheet_dtype == "other":
+                row_dtypes = [_infer_dim_type(r["title"], r.get("category", "")) for r in other_rows]
+                non_other = [dt for dt in row_dtypes if dt != "other"]
+                if non_other and len(set(non_other)) == 1:
+                    sheet_dtype = non_other[0]
+
+            stem = _clean_sheet_stem(other_sname)
+            matched_dim: OverallScoringDimension | None = None
+            if sheet_dtype != "other":
+                candidates_d = [d for d in dimensions if d.dim_type == sheet_dtype]
+                unfilled = [d for d in candidates_d if d.dim_id not in detailed_dim_ids]
+                pool = unfilled or candidates_d
+                if pool:
+                    matched_dim = next(
+                        (d for d in pool if stem and (stem in d.name or d.name in stem)),
+                        pool[0],
+                    )
+            if matched_dim is None and len(stem) >= 2:
+                matched_dim = next(
+                    (d for d in dimensions if stem in d.name or d.name in stem),
+                    None,
+                )
+
+            if matched_dim is not None:
+                for r in other_rows:
+                    _append_detailed_criterion(matched_dim, r)
+                detailed_dim_ids.add(matched_dim.dim_id)
+            else:
+                # Mixed or extra sub-sheet: route each row to a matching dimension by inferred dim_type, or create one
+                unmatched_rows: list[dict[str, Any]] = []
+                for r in other_rows:
+                    r_dt = _infer_dim_type(r["title"], r.get("category", ""))
+                    r_dim = next((d for d in dimensions if r_dt != "other" and d.dim_type == r_dt), None)
+                    if r_dim is not None:
+                        _append_detailed_criterion(r_dim, r)
+                        detailed_dim_ids.add(r_dim.dim_id)
+                    else:
+                        unmatched_rows.append(r)
+                if unmatched_rows:
+                    extra_sum = round(sum(float(r["max_score"]) for r in unmatched_rows), 2)
+                    extra_dim = OverallScoringDimension(
+                        dim_id=f"DIM-EXTRA-{len(dimensions) + 1}",
+                        name=stem or other_sname[:24],
+                        dim_type=sheet_dtype,
+                        raw_max_score=extra_sum,
+                        weight=1.0,
+                        weighted_max_score=extra_sum,
+                        description=f"解析自工作表《{other_sname}》",
+                        evaluable_from_bid=sheet_dtype not in ("price", "poc"),
+                        linked_table="technical" if sheet_dtype == "technical" else "overall",
+                    )
+                    dimensions.append(extra_dim)
+                    for r in unmatched_rows:
+                        _append_detailed_criterion(extra_dim, r)
+                    detailed_dim_ids.add(extra_dim.dim_id)
+
+        # Reconcile raw_max_score & weight for all dimensions populated by detailed sub-sheets,
+        # and create synthetic single-criterion placeholders ONLY for overall dimensions without a sub-sheet
+        for dim in dimensions:
+            children = [c for c in criteria if c.dimension_id == dim.dim_id]
+            if children:
+                child_sum = round(sum(c.max_score for c in children), 2)
+                if child_sum > 0:
+                    dim.raw_max_score = child_sum
+                    if dim.weighted_max_score > 0 and abs(dim.weighted_max_score - child_sum) > 0.5:
+                        dim.weight = round(dim.weighted_max_score / child_sum, 4)
+                    else:
+                        dim.weighted_max_score = child_sum
+                        dim.weight = 1.0
+            else:
+                row = overall_row_by_dim_id.get(dim.dim_id)
+                if row is None:
+                    continue
                 o_idx += 1
                 title = row["title"]
                 rules = row.get("scoring_rules", "")
-                req_v = any(k in f"{title} {rules}".lower() for k in VISION_HINTS) and dtype == "commercial"
+                req_v = any(k in f"{title} {rules}".lower() for k in VISION_HINTS) and dim.dim_type == "commercial"
                 criteria.append(
                     ScoringCriterionItem(
                         criterion_id=f"SC-O{o_idx:02d}",
                         order_index=len(criteria),
-                        table_type="overall",
-                        dimension_id=did,
-                        dim_type=dtype,
+                        table_type="technical" if dim.dim_type == "technical" else "overall",
+                        dimension_id=dim.dim_id,
+                        dim_type=dim.dim_type,
                         category=row.get("category") or title,
                         title=title,
-                        max_score=raw_max,
+                        max_score=dim.raw_max_score,
                         scoring_rules=rules or f"依据独立评分表评审「{title}」。",
                         tender_source=row.get("tender_source", xls.filename),
                         search_keywords=[title],
                         requires_vision=req_v,
-                        evaluable_from_bid=dtype not in ("price", "poc"),
+                        evaluable_from_bid=dim.dim_type not in ("price", "poc"),
                     )
                 )
 
-        # Attach 技术评分表 items to DIM-TECH without double-counting!
-        tech_dim = next((d for d in dimensions if d.dim_type == "technical"), None)
-        if tech_dim is None:
-            tech_raw = round(sum(float(r["max_score"]) for r in tech_sheet_rows), 2)
-            tech_dim = OverallScoringDimension(
-                dim_id=tech_dim_id,
-                name="技术评分",
-                dim_type="technical",
-                raw_max_score=tech_raw,
-                weight=1.0,
-                weighted_max_score=tech_raw,
-                description="技术评分表",
-                evaluable_from_bid=True,
-                linked_table="technical",
-            )
-            dimensions.insert(0, tech_dim)
-
-        tech_raw_sum = round(sum(float(r["max_score"]) for r in tech_sheet_rows), 2)
-        if tech_raw_sum > 0:
-            tech_dim.raw_max_score = tech_raw_sum
-            # Keep weight mathematically aligned with weighted_max_score / raw_max_score
-            if abs(tech_dim.weighted_max_score - tech_raw_sum) > 0.5:
-                tech_dim.weight = round(tech_dim.weighted_max_score / tech_raw_sum, 4)
-            else:
-                tech_dim.weight = 1.0
-
-        for r in tech_sheet_rows:
-            t_idx += 1
-            title = r["title"]
-            kws = [w for w in re.split(r"[\s、，,：:（）()]+", title) if len(w) >= 2][:5]
-            criteria.append(
-                ScoringCriterionItem(
-                    criterion_id=f"SC-T{t_idx:02d}",
-                    order_index=len(criteria),
-                    table_type="technical",
-                    dimension_id=tech_dim.dim_id,
-                    dim_type="technical",
-                    category=r.get("category") or "技术方案",
-                    title=title,
-                    max_score=round(float(r["max_score"]), 2),
-                    scoring_rules=r.get("scoring_rules") or f"依据技术评分表评审「{title}」。",
-                    tender_source=r.get("tender_source", xls.filename),
-                    search_keywords=kws or [title],
-                    requires_vision=False,
-                    evaluable_from_bid=True,
-                )
-            )
+        for idx_c, crit in enumerate(criteria):
+            crit.order_index = idx_c
 
         is_weighted = any(
             0.01 <= d.weight < 0.999 and abs(d.raw_max_score - d.weighted_max_score) > 0.5
             for d in dimensions
         )
         total_max = round(sum(d.weighted_max_score for d in dimensions), 2) or 100.0
+        tech_max = round(sum(c.max_score for c in criteria if c.table_type == "technical"), 2)
+        sheet_label = " + ".join(parsed_sheet_names[:4])
         return ScoringPlan(
             source="uploaded_excel",
             source_label=SCORING_SOURCE_LABELS["uploaded_excel"],
-            source_note=f"解析自独立评分表《{xls.filename}》（总评分表 + 技术评分表）",
+            source_note=f"解析自独立评分表《{xls.filename}》（{sheet_label}）",
             scoring_mode="weighted" if is_weighted else "direct_points",
             total_max_score=total_max,
-            technical_max_score=tech_raw_sum,
+            technical_max_score=tech_max,
             overall_dimensions=dimensions,
             criteria=criteria,
         )
 
-    all_rows = overall_sheet_rows + tech_sheet_rows + other_sheet_rows
+    all_rows = overall_sheet_rows + tech_sheet_rows + [r for _, grp in other_sheet_groups for r in grp]
     if all_rows:
         return _build_plan_from_det_rows(
             all_rows,

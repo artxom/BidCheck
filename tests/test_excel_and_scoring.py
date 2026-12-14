@@ -1399,3 +1399,607 @@ def test_divided_scoring_lot_filtered_tender_retrieval_and_score_parsing() -> No
                 assert any("免费维保" in h.breadcrumb for h in hits)
             if "报价" in crit.title:
                 assert any("投标报价要求" in h.breadcrumb for h in hits)
+
+
+def test_multi_sheet_template_one_to_one_assignment_no_duplicate_claim() -> None:
+    """Each response candidate table/sheet can satisfy at most one tender template sheet (greedy highest-sim-first)."""
+    two_sheet_xlsx = _make_xlsx_bytes(
+        {
+            "硬件报价表": [
+                ["序号", "名称", "数量", "单价(元)", "合价(元)"],
+                [1, "高性能GPU服务器", "", "", ""],
+                ["合计", "", "", "", ""],
+            ],
+            "软件服务报价表": [
+                ["序号", "名称", "数量", "单价(元)", "合价(元)"],
+                [1, "大模型平台软件", "", "", ""],
+                ["合计", "", "", "", ""],
+            ],
+        }
+    )
+    xls_tender = parse_excel_bytes(two_sheet_xlsx, "分项报价表模板.xlsx", section_id="sec_0001", breadcrumb="报价模板")
+    tender_ast = DocumentAST(
+        doc_id="t_2sh", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender",
+        embedded_spreadsheets=[xls_tender],
+    )
+
+    # Case A: Bidder ONLY fills 软件服务报价表 and omits 硬件报价表
+    tbl_sw = TableBlock(
+        table_id="tbl_sw", section_id="sec_0001", row_count=3, col_count=5,
+        headers=["序号", "名称", "数量", "单价(元)", "合价(元)"],
+        rows=[
+            ["序号", "名称", "数量", "单价(元)", "合价(元)"],
+            ["1", "大模型平台软件", "1", "500000", "500000"],
+            ["合计", "", "", "", "500000"],
+        ],
+    )
+    resp_partial = DocumentAST(
+        doc_id="r_one", filename="r.docx", source_path="r.docx", file_type="docx", doc_role="response",
+        sections=[SectionNode(section_id="sec_0001", title="软件服务报价表", breadcrumb="报价部分 > 软件服务报价表", tables=[tbl_sw])],
+    )
+    comps_a, finds_a = compare_embedded_excel_formats(tender_ast, resp_partial)
+    assert len(comps_a) == 2
+    by_sheet = {c.tender_sheet_name: c for c in comps_a}
+    assert by_sheet["软件服务报价表"].matched is True
+    assert by_sheet["软件服务报价表"].status == "consistent"
+    assert by_sheet["硬件报价表"].matched is False
+    assert by_sheet["硬件报价表"].status == "missing"
+    assert any(d.diff_type == "missing_table" and d.severity == "fatal" for d in by_sheet["硬件报价表"].diffs)
+    assert len(finds_a) == 1 and "硬件报价表" in finds_a[0].title
+
+    # Case B: Bidder fills BOTH 硬件报价表 and 软件服务报价表
+    tbl_hw = TableBlock(
+        table_id="tbl_hw", section_id="sec_0002", row_count=3, col_count=5,
+        headers=["序号", "名称", "数量", "单价(元)", "合价(元)"],
+        rows=[
+            ["序号", "名称", "数量", "单价(元)", "合价(元)"],
+            ["1", "高性能GPU服务器", "2", "300000", "600000"],
+            ["合计", "", "", "", "600000"],
+        ],
+    )
+    resp_both = DocumentAST(
+        doc_id="r_both", filename="r.docx", source_path="r.docx", file_type="docx", doc_role="response",
+        sections=[
+            SectionNode(section_id="sec_0001", title="软件服务报价表", breadcrumb="报价部分 > 软件服务报价表", tables=[tbl_sw]),
+            SectionNode(section_id="sec_0002", title="硬件报价表", breadcrumb="报价部分 > 硬件报价表", tables=[tbl_hw]),
+        ],
+    )
+    comps_b, finds_b = compare_embedded_excel_formats(tender_ast, resp_both)
+    assert len(comps_b) == 2
+    assert all(c.status == "consistent" for c in comps_b)
+    assert len({c.response_target_label for c in comps_b}) == 2
+    assert finds_b == []
+
+
+def test_ole10_native_shifted_offset_and_chinese_filename_preservation() -> None:
+    """Shifted \\x01Ole10Native headers (WPS / legacy Packager) must fall back to magic scan and preserve Chinese filename."""
+    from backend.parsers.excel_parser import _unwrap_ole10_native
+
+    valid_xlsx = _make_xlsx_bytes(
+        {
+            "报价明细": [
+                ["序号", "分项名称", "合价(元)"],
+                [1, "平台建设", 880000],
+            ]
+        }
+    )
+
+    # 1. Shifted temp_len (+3 bytes off) with GB18030 Chinese path + trailing Unicode footer after ZIP payload
+    label_gb = r"C:\文档\分项报价模板.xlsx".encode("gb18030") + b"\x00"
+    orig_gb = r"C:\文档\分项报价模板.xlsx".encode("gb18030") + b"\x00"
+    temp_path = b"C:\\temp\\wps_tmp.xlsx\x00"
+    trailing_footer = struct.pack("<I", 4) + "报价".encode("utf-16le") + b"\x00\x00"
+    shifted_body = (
+        struct.pack("<H", 2)
+        + label_gb
+        + orig_gb
+        + struct.pack("<I", 0)
+        + struct.pack("<I", len(temp_path) + 3)  # Intentionally shifted by +3 bytes!
+        + temp_path
+        + struct.pack("<I", len(valid_xlsx))
+        + valid_xlsx
+        + trailing_footer
+    )
+    shifted_stream = struct.pack("<I", len(shifted_body)) + shifted_body
+    unwrapped = _unwrap_ole10_native(shifted_stream)
+    assert unwrapped is not None
+    uname, upayload = unwrapped
+    assert uname == "分项报价模板.xlsx"
+    assert upayload == valid_xlsx
+
+    ole_shifted = _build_minimal_ole2_cfb({"\x01Ole10Native": shifted_stream})
+    assert is_likely_spreadsheet_bytes(ole_shifted, "oleObject1.bin") is True
+    parsed = parse_excel_bytes(ole_shifted, "oleObject1.bin", "xls_shift1")
+    assert not parsed.parse_error
+    assert parsed.filename == "分项报价模板.xlsx"
+    assert parsed.sheets[0].rows[1] == ["1", "平台建设", "880000"]
+
+    # 2. Wildly out-of-bounds temp_len must STILL fall back to magic scan AND preserve UTF-8 Chinese filename
+    label_utf8 = "附件二_报价明细.xlsx".encode("utf-8") + b"\x00"
+    oob_body = (
+        struct.pack("<H", 2)
+        + label_utf8
+        + label_utf8
+        + struct.pack("<I", 0)
+        + struct.pack("<I", 999999)  # Exceeds stream length!
+        + temp_path
+        + struct.pack("<I", len(valid_xlsx))
+        + valid_xlsx
+    )
+    oob_stream = struct.pack("<I", len(oob_body)) + oob_body
+    unwrapped_oob = _unwrap_ole10_native(oob_stream)
+    assert unwrapped_oob is not None
+    assert unwrapped_oob[0] == "附件二_报价明细.xlsx"
+    parsed_oob = parse_excel_bytes(_build_minimal_ole2_cfb({"\x01Ole10Native": oob_stream}), "oleObject2.bin")
+    assert not parsed_oob.parse_error
+    assert parsed_oob.filename == "附件二_报价明细.xlsx"
+    assert len(parsed_oob.sheets) == 1
+
+    # 3. Shifted \x01Ole10Native wrapping legacy BIFF8 .xls preserves Chinese .xls filename
+    biff8 = _build_minimal_biff8_xls()
+    xls_label = "旧版报价表.xls".encode("utf-8") + b"\x00"
+    shifted_xls_body = (
+        struct.pack("<H", 2)
+        + xls_label
+        + xls_label
+        + struct.pack("<I", 0)
+        + struct.pack("<I", len(temp_path) + 5)
+        + temp_path
+        + struct.pack("<I", len(biff8))
+        + biff8
+    )
+    shifted_xls_stream = struct.pack("<I", len(shifted_xls_body)) + shifted_xls_body
+    parsed_biff = parse_excel_bytes(
+        _build_minimal_ole2_cfb({"\x01Ole10Native": shifted_xls_stream}), "oleObject3.bin"
+    )
+    assert not parsed_biff.parse_error
+    assert parsed_biff.filename == "旧版报价表.xls"
+    assert parsed_biff.file_ext == ".xls"
+    assert parsed_biff.sheets[0].sheet_name == "报价明细"
+
+
+def test_scoring_extraction_generic_excel_three_sheet_workbook_and_single_sheet_weights() -> None:
+    """Verify (a) generic embedded Excel header detection, (b) 3-sheet workbook retention, (c) single-table weights."""
+    from backend.agents.scoring_engine import (
+        _build_plan_from_det_rows,
+        _build_plan_from_uploaded_workbook_fallback,
+        _extract_rows_from_table_grid,
+    )
+
+    dummy_tender = DocumentAST(
+        doc_id="t0", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender"
+    )
+
+    # (a) Generic Word-embedded scoring Excel (Microsoft_Excel_Worksheet1.xlsx / Sheet1 under 附件二)
+    generic_scoring_xlsx = _make_xlsx_bytes(
+        {
+            "Sheet1": [
+                ["一级指标", "二级指标", "分值", "评分标准"],
+                ["技术方案", "架构设计", 40, "架构合理且高可用得40分"],
+                ["商务资信", "同类案例", 20, "每个银行案例得5分，最高20分"],
+                ["项目报价", "投标报价", 40, "低价基准法"],
+            ]
+        }
+    )
+    xls_generic = parse_excel_bytes(
+        generic_scoring_xlsx,
+        "Microsoft_Excel_Worksheet1.xlsx",
+        attachment_id="xls_gen1",
+        section_id="sec_att2",
+        breadcrumb="附件二",
+        context_text="详见下表",
+    )
+    t_generic = DocumentAST(
+        doc_id="t_gen", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender",
+        sections=[
+            SectionNode(
+                section_id="sec_att2",
+                title="附件二",
+                breadcrumb="附件二",
+                paragraphs=["详见下表"],
+                embedded_spreadsheets=["xls_gen1"],
+            )
+        ],
+        embedded_spreadsheets=[xls_generic],
+    )
+    formatted, has_explicit, det_rows = extract_tender_scoring_candidates(t_generic)
+    assert has_explicit is True
+    assert len(det_rows) == 3
+    assert "架构设计" in formatted
+    # Must NOT be misflagged by template_comparator as a missing bidder fill-in template!
+    empty_resp = DocumentAST(
+        doc_id="r_empty", filename="r.docx", source_path="r.docx", file_type="docx", doc_role="response"
+    )
+    tpl_comps, _ = compare_embedded_excel_formats(t_generic, empty_resp)
+    assert tpl_comps == []
+
+    # (b) 3-sheet uploaded scoring Excel (总评分表 + 技术评分表 + 商务评分表) must retain ALL 商务评分表 criteria
+    three_sheet_100 = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评分维度", "权重", "原始满分", "说明"],
+                ["技术评分", "50%", 100, "详见技术评分表"],
+                ["商务评分", "20%", 100, "详见商务评分表"],
+                ["报价评分", "30%", 100, "基准价法"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["架构", "总体架构设计", 60, "架构先进合理"],
+                ["实施", "项目实施计划", 40, "计划详实"],
+            ],
+            "商务评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["资质", "企业权威资质认证", 40, "ISO/CMMI证书扫描件"],
+                ["业绩", "金融行业同类案例", 60, "近三年银行合同扫描件"],
+            ],
+        }
+    )
+    plan_3sh = _build_plan_from_uploaded_workbook_fallback(
+        parse_excel_bytes(three_sheet_100, "三表评分标准.xlsx"), dummy_tender
+    )
+    assert plan_3sh.scoring_mode == "weighted"
+    assert plan_3sh.total_max_score == 100.0
+    assert [d.weighted_max_score for d in plan_3sh.overall_dimensions] == [50.0, 20.0, 30.0]
+    crit_titles = [c.title for c in plan_3sh.criteria]
+    assert "总体架构设计" in crit_titles and "项目实施计划" in crit_titles
+    assert "企业权威资质认证" in crit_titles and "金融行业同类案例" in crit_titles
+    assert "商务评分" not in crit_titles  # Synthetic placeholder replaced by real sub-sheet criteria!
+    assert len(plan_3sh.criteria) == 5  # 2 tech + 2 comm + 1 price
+    comm_crits = [c for c in plan_3sh.criteria if c.dim_type == "commercial"]
+    assert all(c.requires_vision for c in comm_crits)
+    # Verify weighted aggregation math on 3-sheet plan (no double-weighting)
+    for c in plan_3sh.criteria:
+        c.score_status = "scored"
+        c.awarded_score = c.max_score * 0.8
+    agg_3sh = aggregate_scoring_summary(plan_3sh)
+    assert agg_3sh.final_score == 80.0 and agg_3sh.final_max_score == 100.0
+
+    # Also test 3-sheet where 商务评分表 sums directly to weighted cap (8 + 12 = 20)
+    three_sheet_direct_comm = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评分维度", "权重", "分值", "说明"],
+                ["技术评分", "50%", 50, "技术标"],
+                ["商务评分", "20%", 20, "商务标"],
+                ["报价评分", "30%", 30, "报价"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["架构", "总体架构", 100, "架构"],
+            ],
+            "商务评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["资质", "资质证书", 8, "ISO"],
+                ["业绩", "合同案例", 12, "案例"],
+            ],
+        }
+    )
+    plan_3sh_dc = _build_plan_from_uploaded_workbook_fallback(
+        parse_excel_bytes(three_sheet_direct_comm, "三表混合.xlsx"), dummy_tender
+    )
+    assert plan_3sh_dc.total_max_score == 100.0
+    comm_dim = next(d for d in plan_3sh_dc.overall_dimensions if d.dim_type == "commercial")
+    assert comm_dim.raw_max_score == 20.0 and comm_dim.weighted_max_score == 20.0 and comm_dim.weight == 1.0
+
+    # (c) _build_plan_from_det_rows must preserve explicit fractional weights without double-weighting
+    # c1: Single-sheet raw-100 + fractional weights
+    g_raw100 = [
+        ["评分维度", "权重", "原始满分", "说明"],
+        ["技术评分", "50%", "100", "技术方案"],
+        ["报价评分", "30%", "100", "低价优先"],
+        ["POC演示", "20%", "100", "现场演示"],
+    ]
+    p_c1 = _build_plan_from_det_rows(_extract_rows_from_table_grid(g_raw100[0], g_raw100, 0, "单表"), "uploaded_excel", "c1")
+    assert p_c1.scoring_mode == "weighted"
+    assert p_c1.total_max_score == 100.0
+    assert [(d.dim_type, d.raw_max_score, d.weight, d.weighted_max_score) for d in p_c1.overall_dimensions] == [
+        ("technical", 100.0, 0.5, 50.0),
+        ("price", 100.0, 0.3, 30.0),
+        ("poc", 100.0, 0.2, 20.0),
+    ]
+
+    # c2: Single-sheet already-weighted (50%/50, 30%/30, 20%/20) -> MUST NOT double-weight!
+    g_aw = [
+        ["评分项", "权重", "分值", "说明"],
+        ["技术方案", "50%", "50", "技术"],
+        ["投标报价", "30%", "30", "报价"],
+        ["POC演示", "20%", "20", "演示"],
+    ]
+    p_c2 = _build_plan_from_det_rows(_extract_rows_from_table_grid(g_aw[0], g_aw, 0, "单表"), "tender_extracted", "c2")
+    assert p_c2.scoring_mode == "weighted"
+    assert p_c2.total_max_score == 100.0
+    assert [d.weighted_max_score for d in p_c2.overall_dimensions] == [50.0, 30.0, 20.0]
+
+    # c3: Single-sheet merged dimension weight repeated across technical sub-items (50%, 50%, 30%, 20%)
+    g_merged = [
+        ["一级指标", "权重", "二级指标", "分值", "评分细则"],
+        ["技术评分", "50%", "系统架构", "60", "架构合理"],
+        ["技术评分", "50%", "实施计划", "40", "计划详实"],
+        ["报价评分", "30%", "投标报价", "100", "基准价"],
+        ["POC演示", "20%", "现场演示", "100", "实测"],
+    ]
+    p_c3 = _build_plan_from_det_rows(_extract_rows_from_table_grid(g_merged[0], g_merged, 0, "单表"), "uploaded_excel", "c3")
+    assert p_c3.scoring_mode == "weighted"
+    assert p_c3.total_max_score == 100.0
+    tech_d3 = next(d for d in p_c3.overall_dimensions if d.dim_type == "technical")
+    assert tech_d3.raw_max_score == 100.0 and tech_d3.weight == 0.5 and tech_d3.weighted_max_score == 50.0
+    assert [c.max_score for c in p_c3.criteria if c.table_type == "technical"] == [60.0, 40.0]
+
+    # c4: Multi-item unequal row-level weights (40% + 20% + 25% + 15%) preserve exact weighted score math
+    g_unequal = [
+        ["一级指标", "二级指标", "权重", "满分", "评分细则"],
+        ["技术评分", "系统架构", "40%", "100", "架构"],
+        ["技术评分", "实施计划", "20%", "100", "实施"],
+        ["报价评分", "投标报价", "25%", "100", "报价"],
+        ["POC演示", "现场演示", "15%", "100", "演示"],
+    ]
+    p_c4 = _build_plan_from_det_rows(_extract_rows_from_table_grid(g_unequal[0], g_unequal, 0, "单表"), "uploaded_excel", "c4")
+    assert p_c4.scoring_mode == "weighted"
+    assert p_c4.total_max_score == 100.0
+    tech_crits4 = [c for c in p_c4.criteria if c.table_type == "technical"]
+    # 90% on 40%-weight item + 50% on 20%-weight item => exact weighted tech score = 90*0.4 + 50*0.2 = 46.0
+    tech_crits4[0].score_status = "scored"
+    tech_crits4[0].awarded_score = round(tech_crits4[0].max_score * 0.9, 2)
+    tech_crits4[1].score_status = "scored"
+    tech_crits4[1].awarded_score = round(tech_crits4[1].max_score * 0.5, 2)
+    agg_c4 = aggregate_scoring_summary(p_c4)
+    assert agg_c4.technical_weighted_score == 46.0
+
+
+@pytest.mark.asyncio
+async def test_master_update_plan_ast_cache_sync_offer_replan_and_partial_score_recheck(tmp_path: Path) -> None:
+    """Verify AST cache sync on final_lot switch, offer_replan inline CTA, action='update_plan', and partial-score recheck."""
+    from backend.agents.worker_engine import execute_inspection_workflow
+    from backend.db import save_scoring_plan
+
+    init_db()
+
+    # Build multi-lot tender where A标段 has an embedded Excel template and C标段 does not
+    tender_path = tmp_path / "lot_sync_tender.docx"
+    td = docx.Document()
+    td.add_heading("第一章 项目概况", level=1)
+    td.add_paragraph("A标段：反洗钱助手；C标段：风控助手")
+    td.add_heading("第二章 A标段报价模板", level=1)
+    td.add_paragraph("A标段专属报价附件：")
+    td.add_heading("第三章 C标段采购需求", level=1)
+    td.add_paragraph("C标段需支持实时风控规则引擎与报表导出。")
+    td.save(tender_path)
+
+    a_lot_xls = _make_xlsx_bytes({"A标段报价表": [["序号", "分项名称", "合价(元)"], [1, "反洗钱引擎", ""]]})
+    _inject_embedded_file_into_docx(
+        tender_path, "word/embeddings/A标段报价表.xlsx", a_lot_xls, "A标段专属报价附件"
+    )
+
+    # Response does NOT state lot on cover/filename (so initial detected_lot is "")
+    resp_path = tmp_path / "bid_no_cover_lot.docx"
+    rd = docx.Document()
+    rd.add_heading("一、风控助手建设方案", level=1)
+    rd.add_paragraph("我方提供实时风控规则引擎与报表导出功能，全面满足需求。")
+    rd.save(resp_path)
+
+    uploaded_scoring_bytes = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评分维度", "权重", "原始满分", "说明"],
+                ["技术评分", "60%", 100, "详见技术评分表"],
+                ["报价评分", "40%", 100, "低价基准法"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["技术", "风控引擎能力", 60, "规则引擎完整"],
+                ["技术", "运维保障体系", 40, "SLA明确"],
+            ],
+        }
+    )
+
+    rechecked_cids: list[str] = []
+
+    async def mock_chat_json(
+        project_id: str,
+        role: str,
+        system_prompt: str,
+        user_prompt: str,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], str, int]:
+        if role == "master" and "首席核查总控专家" in system_prompt:
+            # Master identifies final_lot = "C" (differs from initial detected_lot = "")
+            return (
+                {
+                    "target_lot": "C",
+                    "plan_intro": "已锁定 C标段。",
+                    "items": [
+                        {
+                            "category": "procurement_req",
+                            "title": "风控引擎功能响应",
+                            "requirement_text": "支持实时风控规则引擎。",
+                            "tender_source": "第三章",
+                            "risk_level": "score_loss",
+                            "requires_vision": False,
+                            "search_keywords": ["风控", "规则引擎"],
+                        }
+                    ],
+                },
+                "mock-master",
+                60,
+            )
+        if role == "master" and "首席评标专家" in system_prompt:
+            # Force fallback parser so uploaded_excel vs industry_convention is deterministically clear
+            return ({}, "mock-master", 20)
+        if role == "master":
+            # Natural-language replan intent returns action="update_plan"
+            return (
+                {
+                    "action": "update_plan",
+                    "target_lot_override": "",
+                    "disable_keywords": [],
+                    "enable_only_fatal": False,
+                    "reply_markdown": "好的，正按最新评分表重新规划。",
+                },
+                "mock-master",
+                40,
+            )
+        if role == "text_worker" and "模拟评标专家" in system_prompt:
+            m_cid = re.search(r"【评分项编号】:\s*(\S+)", user_prompt)
+            if m_cid:
+                rechecked_cids.append(m_cid.group(1))
+            m_max = re.search(r"【该项满分】:\s*(\d+(?:\.\d+)?)", user_prompt)
+            mx = float(m_max.group(1)) if m_max else 20.0
+            return (
+                {
+                    "score_status": "scored",
+                    "awarded_score": round(mx * 0.9, 1),
+                    "score_tier": "优秀",
+                    "matched_section_ids": ["sec_0001"],
+                    "tender_evidence": "支持风控规则引擎。",
+                    "response_evidence": "已补齐完整响应。",
+                    "rationale": "复检已补齐，改评高分。",
+                    "improvement_tip": "",
+                },
+                "mock-text",
+                50,
+            )
+        if role == "text_worker":
+            return (
+                {
+                    "compliance_status": "passed",
+                    "matched_section_ids": ["sec_0001"],
+                    "evidence_excerpt": "完整满足。",
+                    "conclusion": "已响应。",
+                    "remediation": "",
+                },
+                "mock-text",
+                40,
+            )
+        return (
+            {
+                "overall_verdict": "ready",
+                "verdict_label": "响应完备",
+                "readiness_score": 92,
+                "executive_summary": "复检完成。",
+                "key_risks": [],
+                "priority_actions": [],
+            },
+            "mock-report",
+            50,
+        )
+
+    with (
+        patch("backend.llm.gateway.LLM_GATEWAY.has_configured_key", return_value=True),
+        patch("backend.llm.gateway.LLM_GATEWAY.chat_json", new=AsyncMock(side_effect=mock_chat_json)),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            pid = (await client.post("/api/projects", json={"name": "闭环测试"})).json()["project"]["id"]
+            await client.post(
+                f"/api/projects/{pid}/documents/upload",
+                data={"doc_role": "tender"},
+                files={"file": (tender_path.name, tender_path.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            )
+            await client.post(
+                f"/api/projects/{pid}/documents/upload",
+                data={"doc_role": "response"},
+                files={"file": (resp_path.name, resp_path.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            )
+
+            # Before planning (detected_lot == ""), A标段 template is flagged in /outline
+            outline_before = (await client.get(f"/api/projects/{pid}/outline")).json()
+            assert any("A标段报价表" in f["title"] for f in outline_before["deterministic_findings"])
+
+            # 1. Generate plan -> Master locks final_lot = "C" -> must persist AST cache & deterministic_count
+            r_plan = await client.post(f"/api/projects/{pid}/plan", json={"async_run": False})
+            assert r_plan.status_code == 200
+            p_after_plan = r_plan.json()["project"]
+            assert p_after_plan["target_lot"] == "C"
+
+            outline_after = (await client.get(f"/api/projects/{pid}/outline")).json()
+            assert not any("A标段报价表" in f["title"] for f in outline_after["deterministic_findings"])
+            assert p_after_plan["response_doc"]["deterministic_count"] == len(outline_after["deterministic_findings"])
+
+            # 2. Upload scoring table AFTER plan exists -> assistant message must include meta.offer_replan=True
+            r_up_sc = await client.post(
+                f"/api/projects/{pid}/scoring-table/upload",
+                files={"file": ("独立评分表.xlsx", uploaded_scoring_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            assert r_up_sc.status_code == 200
+            last_msg = r_up_sc.json()["project"]["messages"][-1]
+            assert last_msg["meta"].get("offer_replan") is True
+
+            # 3. Natural-language chat triggering action="update_plan" actually regenerates the plan!
+            r_chat = await client.post(
+                f"/api/projects/{pid}/chat",
+                json={"message": "请按刚上传的评分表重新规划"},
+            )
+            assert r_chat.status_code == 200
+            assert r_chat.json()["message"]["msg_type"] == "plan_card"
+            assert r_chat.json()["project"]["scoring_plan"]["source"] == "uploaded_excel"
+
+            # 4. Delete scoring table after uploaded_excel plan -> message also carries meta.offer_replan=True
+            r_del_sc = await client.delete(f"/api/projects/{pid}/scoring-table")
+            assert r_del_sc.status_code == 200
+            del_msg = r_del_sc.json()["project"]["messages"][-1]
+            assert del_msg["meta"].get("offer_replan") is True
+
+            # 5. Recheck mode must re-score scored criteria that lost significant points (< 85%),
+            #    while skipping already high-scoring (>= 85%) and healthy estimated benchmark items!
+            seeded_plan = ScoringPlan(
+                source="uploaded_excel",
+                source_label="独立上传评分表",
+                scoring_mode="weighted",
+                total_max_score=100.0,
+                technical_max_score=100.0,
+                overall_dimensions=[
+                    OverallScoringDimension(
+                        dim_id="DIM-TECH", name="技术评分", dim_type="technical",
+                        raw_max_score=100, weight=0.6, weighted_max_score=60, linked_table="technical",
+                    ),
+                    OverallScoringDimension(
+                        dim_id="DIM-PRICE", name="报价评分", dim_type="price",
+                        raw_max_score=100, weight=0.2, weighted_max_score=20, evaluable_from_bid=False,
+                    ),
+                    OverallScoringDimension(
+                        dim_id="DIM-COMM", name="商务资信", dim_type="commercial",
+                        raw_max_score=100, weight=0.2, weighted_max_score=20,
+                    ),
+                ],
+                criteria=[
+                    # Low partial score (30/60 = 50% < 85%) -> MUST re-score
+                    ScoringCriterionItem(
+                        criterion_id="SC-T01", order_index=0, table_type="technical", dimension_id="DIM-TECH",
+                        dim_type="technical", title="风控引擎能力", max_score=60, score_status="scored", awarded_score=30.0,
+                    ),
+                    # High score (36/40 = 90% >= 85%) -> MUST NOT re-score
+                    ScoringCriterionItem(
+                        criterion_id="SC-T02", order_index=1, table_type="technical", dimension_id="DIM-TECH",
+                        dim_type="technical", title="运维保障体系", max_score=40, score_status="scored", awarded_score=36.0,
+                    ),
+                    # Healthy benchmark estimated price (80/100) -> MUST NOT re-score
+                    ScoringCriterionItem(
+                        criterion_id="SC-O01", order_index=2, table_type="overall", dimension_id="DIM-PRICE",
+                        dim_type="price", title="报价评分", max_score=100, score_status="estimated", awarded_score=80.0,
+                    ),
+                    # Failed criterion -> MUST re-score
+                    ScoringCriterionItem(
+                        criterion_id="SC-O02", order_index=3, table_type="overall", dimension_id="DIM-COMM",
+                        dim_type="commercial", title="企业资质", max_score=50, score_status="failed", awarded_score=None,
+                    ),
+                    # Zero-score criterion -> MUST re-score
+                    ScoringCriterionItem(
+                        criterion_id="SC-O03", order_index=4, table_type="overall", dimension_id="DIM-COMM",
+                        dim_type="commercial", title="同业案例", max_score=50, score_status="scored", awarded_score=0.0,
+                    ),
+                ],
+            )
+            save_scoring_plan(pid, seeded_plan)
+            rechecked_cids.clear()
+
+            await execute_inspection_workflow(pid, recheck_only=True)
+            assert set(rechecked_cids) == {"SC-T01", "SC-O02", "SC-O03"}
+            refreshed = (await client.get(f"/api/projects/{pid}")).json()["project"]
+            by_cid = {c["criterion_id"]: c for c in refreshed["scoring_plan"]["criteria"]}
+            assert by_cid["SC-T01"]["awarded_score"] == 54.0  # Updated from 30.0 -> 54.0!
+            assert by_cid["SC-T02"]["awarded_score"] == 36.0  # Preserved untouched!
+            assert by_cid["SC-O01"]["awarded_score"] == 80.0  # Preserved untouched!
+            assert by_cid["SC-O02"]["awarded_score"] == 45.0  # Recovered from failed!
+            assert by_cid["SC-O03"]["awarded_score"] == 45.0  # Recovered from 0.0!
+            # Final weighted score: Tech (90/100*60=54) + Price (80/100*20=16) + Comm (90/100*20=18) = 88.0
+            assert refreshed["report"]["scoring_summary"]["final_score"] == 88.0

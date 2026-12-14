@@ -25,6 +25,7 @@ from backend.parsers.indexer import (
     build_tender_digest,
     parse_and_cache_document,
     run_deterministic_scanners,
+    save_ast_cache,
 )
 from backend.parsers.models import DocumentAST, EmbeddedSpreadsheet
 from backend.schemas import CATEGORY_LABELS, ChatMessage, ChecklistItem, ProjectDetail, ScoringPlan
@@ -379,9 +380,15 @@ async def generate_inspection_plan(
 
         final_lot = str(plan_json.get("target_lot") or detected_lot or "").strip().upper()
         if final_lot and final_lot != (detected_lot or ""):
-            await asyncio.to_thread(
-                run_deterministic_scanners, response_ast, tender_ast, final_lot
-            )
+            def _rescan_and_sync_cache() -> None:
+                response_ast.metadata["target_lot"] = final_lot
+                run_deterministic_scanners(response_ast, tender_ast, final_lot)
+                save_ast_cache(response_ast)
+
+            await asyncio.to_thread(_rescan_and_sync_cache)
+        elif final_lot and response_ast.metadata.get("target_lot") != final_lot:
+            response_ast.metadata["target_lot"] = final_lot
+            await asyncio.to_thread(save_ast_cache, response_ast)
         raw_items = plan_json.get("items") or []
         valid_cats = set(CATEGORY_LABELS.keys())
 
@@ -474,13 +481,33 @@ async def generate_inspection_plan(
         if final_lot and f"{final_lot}标" not in proj_title:
             proj_title = f"{proj_title}（{final_lot}标段）"
 
+        new_det_count = len(response_ast.deterministic_findings)
+        prev_det_count = proj.response_doc.deterministic_count
+        prev_doc_lot = str(proj.response_doc.metadata.get("target_lot") or "")
+        updated_resp_doc = proj.response_doc.model_copy(
+            update={
+                "deterministic_count": new_det_count,
+                "metadata": {
+                    **proj.response_doc.metadata,
+                    **({"target_lot": final_lot} if final_lot else {}),
+                },
+            }
+        )
+
         total_planned_tasks = len(checklist) + len(scoring_plan.criteria)
         update_project_fields(
             project_id,
             name=proj_title[:60],
             target_lot=final_lot,
             stage="awaiting_confirm",
+            response_doc_json=updated_resp_doc.model_dump_json(),
         )
+        if new_det_count != prev_det_count or (final_lot and final_lot != prev_doc_lot):
+            await EVENT_BUS.emit(
+                project_id,
+                "doc_mounted",
+                {"doc_role": "response", "summary": updated_resp_doc.model_dump()},
+            )
         await EVENT_BUS.sync_and_broadcast_telemetry(
             project_id,
             stage="awaiting_confirm",
@@ -675,6 +702,15 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
 
     # If user requested switching lot, regenerate plan for that lot
     if lot_override and proj.tender_doc and proj.response_doc and lot_override != proj.target_lot:
+        if is_project_running(project_id):
+            busy_reply = append_message(
+                project_id,
+                "assistant",
+                "当前已有任务正在运行中，请等待完成或先点击停止后再切换标段重新规划。",
+                msg_type="text",
+            )
+            await EVENT_BUS.emit(project_id, "chat_message", busy_reply.model_dump())
+            return busy_reply
         return await generate_inspection_plan(project_id, target_lot_override=lot_override)
 
     # Apply checklist modifications if any
@@ -705,6 +741,22 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
             await EVENT_BUS.emit(
                 project_id, "checklist_replaced", {"items": [x.model_dump() for x in proj.checklist]}
             )
+
+    # Handle explicit natural-language replan request (e.g. "按刚上传的评分表重新规划")
+    if action == "update_plan" and not plan_modified:
+        if proj.tender_doc and proj.response_doc:
+            if is_project_running(project_id):
+                busy_reply = append_message(
+                    project_id,
+                    "assistant",
+                    "当前已有任务正在运行中，请等待完成或先点击停止后再重新规划。",
+                    msg_type="text",
+                )
+                await EVENT_BUS.emit(project_id, "chat_message", busy_reply.model_dump())
+                return busy_reply
+            return await generate_inspection_plan(project_id, target_lot_override=lot_override or None)
+        if reply_md == "收到。":
+            reply_md = "请先导入招标与响应文件后再生成检查计划。"
 
     if action == "start_run" and proj.checklist:
         launch_background_inspection(project_id, recheck_only=False)

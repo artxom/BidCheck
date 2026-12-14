@@ -105,6 +105,7 @@ async def _finalize_scoring_doc(project_id: str, file_path: Path, orig_name: str
             "assistant",
             f"已挂载独立评分表 `{display_name}`（`{summary.total_sheets}` 页：{sheets_str}），可点击「重新规划」按该评分表重建评分体系。",
             msg_type="text",
+            meta={"offer_replan": True, "scoring_filename": display_name},
         )
         await EVENT_BUS.emit(project_id, "chat_message", msg.model_dump())
 
@@ -339,6 +340,7 @@ async def api_delete_scoring_table(project_id: str) -> dict[str, Any]:
             "assistant",
             "已移除独立评分表，点击「重新规划」后将自动从招标文件提取或按行业惯例构建评分体系。",
             msg_type="text",
+            meta={"offer_replan": True},
         )
         await EVENT_BUS.emit(project_id, "chat_message", msg.model_dump())
     return {"project": get_project(project_id).model_dump()}  # type: ignore[union-attr]

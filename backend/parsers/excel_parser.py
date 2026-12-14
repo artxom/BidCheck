@@ -693,56 +693,107 @@ def _extract_ole2_streams(data: bytes) -> dict[str, bytes]:
     return streams
 
 
+def _is_valid_zip_bytes(raw_bytes: bytes) -> bool:
+    if not raw_bytes.startswith(ZIP_MAGIC):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r"):
+            return True
+    except Exception:
+        return False
+
+
 def _unwrap_ole10_native(stream_bytes: bytes) -> tuple[str, bytes] | None:
-    """Parse Microsoft \\x01Ole10Native embedded file wrapper -> (original_filename, payload_bytes)."""
+    """Parse Microsoft \\x01Ole10Native embedded file wrapper -> (original_filename, payload_bytes).
+
+    Validates extracted payload magic against the declared extension and tolerates header-offset
+    variations (e.g. WPS Office or legacy Packager) by falling back to magic-byte scanning while
+    preserving the sanitized original filename.
+    """
     if len(stream_bytes) < 16:
         return None
+
+    parsed_label = ""
+    search_start = 4
     try:
         # Format: [4B total_size][2B flags=0x0002][ANSI label\0][ANSI org_path\0][4B flags2][4B temp_len][temp_path\0][4B data_len][data]
         pos = 4  # skip total_size
         flags = struct.unpack_from("<H", stream_bytes, pos)[0]
-        if flags != 2:
-            # Fallback: scan for ZIP or OLE2 magic directly inside stream
-            for magic, ext in ((ZIP_MAGIC, ".xlsx"), (OLE2_MAGIC, ".xls")):
-                idx = stream_bytes.find(magic)
-                if idx != -1:
-                    return f"embedded{ext}", stream_bytes[idx:]
-            return None
-        pos += 2
+        if flags == 2:
+            pos += 2
 
-        def _read_cstr(start: int) -> tuple[str, int]:
-            nul = stream_bytes.find(b"\x00", start)
-            if nul == -1:
-                raise ValueError("unterminated string")
-            raw = stream_bytes[start:nul]
-            for enc in ("utf-8", "gb18030", "latin-1"):
-                try:
-                    return raw.decode(enc), nul + 1
-                except UnicodeDecodeError:
-                    continue
-            return raw.decode("latin-1", errors="ignore"), nul + 1
+            def _read_cstr(start: int) -> tuple[str, int]:
+                nul = stream_bytes.find(b"\x00", start)
+                if nul == -1:
+                    raise ValueError("unterminated string")
+                raw = stream_bytes[start:nul]
+                for enc in ("utf-8", "gb18030", "latin-1"):
+                    try:
+                        return raw.decode(enc), nul + 1
+                    except UnicodeDecodeError:
+                        continue
+                return raw.decode("latin-1", errors="ignore"), nul + 1
 
-        label, pos = _read_cstr(pos)
-        _orig_path, pos = _read_cstr(pos)
-        pos += 4  # flags2
-        if pos + 4 > len(stream_bytes):
-            return None
-        temp_len = struct.unpack_from("<I", stream_bytes, pos)[0]
-        pos += 4 + temp_len
-        if pos + 4 > len(stream_bytes):
-            return None
-        data_len = struct.unpack_from("<I", stream_bytes, pos)[0]
-        pos += 4
-        payload = stream_bytes[pos : pos + data_len]
-        if payload:
-            return _sanitize_filename(label, "embedded.xlsx"), payload
+            label, pos = _read_cstr(pos)
+            parsed_label = _sanitize_filename(label, "")
+            search_start = pos
+            orig_path, pos = _read_cstr(pos)
+            if not parsed_label and orig_path:
+                parsed_label = _sanitize_filename(orig_path, "")
+            search_start = pos
+
+            pos += 4  # flags2
+            if pos + 4 <= len(stream_bytes):
+                temp_len = struct.unpack_from("<I", stream_bytes, pos)[0]
+                pos += 4 + temp_len
+                if pos + 4 <= len(stream_bytes):
+                    data_len = struct.unpack_from("<I", stream_bytes, pos)[0]
+                    pos += 4
+                    if 0 < data_len <= len(stream_bytes) - pos:
+                        payload = stream_bytes[pos : pos + data_len]
+                        label_ext = Path(parsed_label).suffix.lower() if parsed_label else ""
+                        if label_ext in (".xlsx", ".xlsm", ".docx", ".pptx"):
+                            magic_ok = payload.startswith(ZIP_MAGIC)
+                        elif label_ext == ".xls":
+                            magic_ok = payload.startswith(OLE2_MAGIC) or payload.startswith(ZIP_MAGIC)
+                        elif label_ext == ".csv":
+                            magic_ok = b"\x00" not in payload[:512]
+                        elif label_ext:
+                            magic_ok = True
+                        else:
+                            magic_ok = payload.startswith(ZIP_MAGIC) or payload.startswith(OLE2_MAGIC)
+
+                        if magic_ok:
+                            default_ext = ".xls" if payload.startswith(OLE2_MAGIC) else ".xlsx"
+                            return _sanitize_filename(parsed_label, f"embedded{default_ext}"), payload
     except Exception:
         pass
 
-    for magic, ext in ((ZIP_MAGIC, ".xlsx"), (OLE2_MAGIC, ".xls")):
-        idx = stream_bytes.find(magic)
-        if idx != -1:
-            return f"embedded{ext}", stream_bytes[idx:]
+    # Offset-tolerant fallback: scan for ZIP (.xlsx/.xlsm) or OLE2 (.xls) magic while preserving parsed_label
+    label_ext = Path(parsed_label).suffix.lower() if parsed_label else ""
+    magic_order = (
+        ((OLE2_MAGIC, ".xls"), (ZIP_MAGIC, ".xlsx"))
+        if label_ext == ".xls"
+        else ((ZIP_MAGIC, ".xlsx"), (OLE2_MAGIC, ".xls"))
+    )
+    for magic, ext in magic_order:
+        idx = stream_bytes.find(magic, search_start)
+        if idx == -1 and search_start > 4:
+            idx = stream_bytes.find(magic, 4)
+        if idx == -1:
+            continue
+
+        payload_slice = stream_bytes[idx:]
+        if idx >= 4:
+            cand_len = struct.unpack_from("<I", stream_bytes, idx - 4)[0]
+            min_len = 512 if magic == OLE2_MAGIC else 32
+            if min_len <= cand_len <= len(stream_bytes) - idx:
+                cand_slice = stream_bytes[idx : idx + cand_len]
+                if magic == OLE2_MAGIC or _is_valid_zip_bytes(cand_slice):
+                    payload_slice = cand_slice
+
+        resolved_name = _sanitize_filename(parsed_label, f"embedded{ext}")
+        return resolved_name, payload_slice
     return None
 
 

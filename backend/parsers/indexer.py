@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from collections import Counter
@@ -639,6 +638,14 @@ def build_response_outline_summary(response_ast: DocumentAST, compact: bool = Tr
     return "\n".join(lines)
 
 
+def save_ast_cache(ast: DocumentAST) -> Path:
+    """Persist an updated DocumentAST JSON snapshot to AST_CACHE_DIR."""
+    ensure_data_dirs()
+    cache_file = AST_CACHE_DIR / f"{ast.doc_id}.json"
+    cache_file.write_text(ast.model_dump_json(), encoding="utf-8")
+    return cache_file
+
+
 def parse_and_cache_document(
     file_path: str | Path,
     doc_role: str,
@@ -660,7 +667,7 @@ def parse_and_cache_document(
                     run_deterministic_scanners(
                         ast, tender_ast_for_response, target_lot_override=target_lot_override
                     )
-                    cache_file.write_text(ast.model_dump_json(), encoding="utf-8")
+                    save_ast_cache(ast)
                 return ast
         except Exception:
             pass
@@ -679,5 +686,5 @@ def parse_and_cache_document(
             ast, tender_ast_for_response, target_lot_override=target_lot_override
         )
 
-    cache_file.write_text(ast.model_dump_json(), encoding="utf-8")
+    save_ast_cache(ast)
     return ast

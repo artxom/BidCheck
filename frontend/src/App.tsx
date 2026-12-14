@@ -242,7 +242,12 @@ export const App: React.FC = () => {
       api.getProject(projId).then((r) => {
         setActiveProject((cur) =>
           cur && cur.id === projId
-            ? { ...cur, name: r.project.name, target_lot: r.project.target_lot }
+            ? {
+                ...cur,
+                name: r.project.name,
+                target_lot: r.project.target_lot,
+                response_doc: r.project.response_doc,
+              }
             : cur,
         );
       });

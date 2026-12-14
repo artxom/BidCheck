@@ -133,7 +133,7 @@
 | `PATCH` | `/api/projects/{id}/checklist/{item_id}` | 启用或跳过单条核查项（同步重算计划预估） |
 | `POST` | `/api/projects/{id}/chat` | 向 Master Agent 发送自然语言指令 |
 | `POST` | `/api/projects/{id}/plan` | 显式触发或按指定标段生成核查清单与双层评分体系（支持 `async_run=true` 异步可取消执行） |
-| `POST` | `/api/projects/{id}/run` | 启动后台并发核查与多 Agent 分工评分（`recheck_only=true` 时仅复检问题项与未评分/零分项） |
+| `POST` | `/api/projects/{id}/run` | 启动后台并发核查与多 Agent 分工评分（`recheck_only=true` 时仅复检问题项与未评分/失败/零分及失分明显（`<85%`）的已评分项） |
 | `POST` | `/api/projects/{id}/cancel` | 中止当前项目正在运行中的规划或核查后台任务 |
 | `GET` | `/api/projects/{id}/events` | **SSE 实时流**：推送 `telemetry`、`item_updated`、`checklist_replaced`、`scoring_plan_updated`、`chat_message`、`report_ready`、`doc_mounted` |
 | `GET` | `/api/projects/{id}/outline` | 获取响应文件目录大纲与固有红线扫描列表 |
@@ -264,6 +264,34 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 8.2 — `v0.8.0` 独立复审缺陷修复与交互闭环加固（2026-12-14）
+- **阶段目标**：修复独立代码审查中定位的 5 类边界缺陷与交互断点，涵盖多 Sheet 模板一对一防重复认领、WPS/旧版 Packager `\x01Ole10Native` 偏移容错与中文文件名保留、无特征命名内嵌评分 Excel/三表独立评分簿/单表加权评分兜底、Master Agent 自然语言重规划与 AST 缓存同步、评分表变更内联「重新规划」按钮、复检重评部分失分项及静态代码清理。
+- **核心修复内容**：
+  1. **多 Sheet 模板一对一最优匹配防重复认领（`backend/parsers/template_comparator.py`）**：
+     - 将 `compare_embedded_excel_formats` 升级为全局最高相似度优先的一对一贪心分配，确保同一张投标表格/内嵌表至多匹配一张招标模板 Sheet；彻底修复招标包含两张同表头模板（如 `硬件报价表` + `软件服务报价表`）且投标遗漏其一时误报 `consistent` 的问题，并同步扩展 `_is_pure_scoring_rubric_sheet` 识别泛化表头评分簿。
+  2. **`\x01Ole10Native` 魔数校验、偏移容错与中文文件名保留（`backend/parsers/excel_parser.py`）**：
+     - 在 `_unwrap_ole10_native` 中增加基于声明扩展名的魔数校验（ZIP/OLE2/CSV）与边界保护，当 WPS Office 或旧版 Packager 产生 `temp_len` 偏移或越界时自动降级至魔数扫描（支持校验长度前缀裁剪尾部 Unicode 元数据），并始终通过 `_sanitize_filename` 保留已解析的原始中文文件名而非退回 `embedded.xlsx`。
+  3. **三类评分表提取与加权兜底修复（`backend/agents/scoring_engine.py`）**：
+     - `extract_tender_scoring_candidates` 新增对内嵌 Excel `sh.headers` 与横幅标题行的评分列检测，支持提取以 Word 默认名（如 `Microsoft_Excel_Worksheet1.xlsx / Sheet1`）挂在通用章节（如 `附件二`）下的评分簿；
+     - 重构 `_build_plan_from_uploaded_workbook_fallback` 保留并按维度挂载 `other_sheet_rows`（如 `总评分表 + 技术评分表 + 商务评分表` 三表工作簿），用真实子表明细替换占位单指标并精确校准 `raw_max_score` 与 `weight`；
+     - 升级 `_build_plan_from_det_rows` 完整保留单 Sheet 上传 Excel 或单表招标评分表中的显式小数权重（支持原始 100 分加权、仅列权重、已加权防双倍乘权、合并单元格维度权重与多项不等权重精确折算）。
+  4. **Master Agent 重规划、AST 缓存持久化、内联 CTA 与复检评分闭环（`backend/agents/master_agent.py` / `backend/parsers/indexer.py` / `backend/routers/projects.py` / `backend/agents/worker_engine.py` / `frontend/src/components/MasterChatPane.tsx` / `frontend/src/App.tsx`）**：
+     - 在 `handle_user_chat` 中处理 `action == "update_plan"`（且 `not plan_modified`）的自然语言重新规划指令；
+     - 新增 `save_ast_cache`，在 `generate_inspection_plan` 发生 `final_lot != detected_lot` 重扫时同步落盘 AST JSON 缓存、更新 SQLite `response_doc.deterministic_count` 并推送 `doc_mounted`，确保 `/outline` 立即反映目标标段过滤结果；
+     - 在上传或移除独立评分表（已有检查计划时）的消息上附带 `meta.offer_replan: true`，于 `MasterChatPane` 原地渲染 macOS 风格内联「重新规划」按钮（支持深浅色与已有新计划降级为次级样式）；
+     - 升级 `execute_inspection_workflow(..., recheck_only=True)` 同步重评失分明显的已评分项（`score_status == "scored"` 且 `awarded_score < max_score * 0.85` 或 `<= 0`）及失败/待评项，同时跳过高分项与正常报价估算项以节省 Token。
+  5. **静态代码清理与可读性收口**：
+     - 清理 `backend/exporters/xlsx_exporter.py`（未用 `asyncio`）、`backend/parsers/template_comparator.py`（未用 `SectionNode`/`TableBlock`）、`backend/parsers/indexer.py`（未用 `json`）及 `backend/agents/worker_engine.py`（未用 `Any`）中的冗余导入，全量 Python AST 与 TypeScript `--noUnusedLocals --noUnusedParameters` 审计零告警。
+- **涉及主要文件**：
+  - 后端：`backend/parsers/template_comparator.py`、`backend/parsers/excel_parser.py`、`backend/parsers/indexer.py`、`backend/agents/scoring_engine.py`、`backend/agents/master_agent.py`、`backend/agents/worker_engine.py`、`backend/routers/projects.py`、`backend/exporters/xlsx_exporter.py`
+  - 前端：`frontend/src/components/MasterChatPane.tsx`、`frontend/src/App.tsx`
+  - 测试与文档：`tests/test_excel_and_scoring.py`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npm run build)` 与 `npx tsc --noEmit --noUnusedLocals --noUnusedParameters` 零报错通过
+  - `.venv/bin/pytest -v` **26/26** 全量自动化测试通过（新增 4 组专项回归测试，覆盖多 Sheet 一对一防重复认领、偏移 `\x01Ole10Native` 中文文件名恢复、泛化内嵌评分 Excel / 三表评分簿 / 单表多种加权形式、以及 `final_lot` AST 缓存同步 + `meta.offer_replan` + `action="update_plan"` + 部分失分复检全闭环）
+
+---
 
 ### Milestone 8.1 — `v0.8.0` 缺陷复审与鲁棒性加固（2026-12-14）
 - **阶段目标**：对 `v0.8.0` 内嵌 Excel 提取/比对与双层多 Agent 评分引擎进行深度对抗性审查，彻底修复跨标段招标检索串标、加权总评分双倍乘权、表头列映射错位、重复子表头误报、非 Excel OLE2 误识别与 Windows 路径脱敏等高危缺陷，并补齐实时在线浏览器多视口深浅色交互验证。

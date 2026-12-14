@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any
 
 from backend.agents.scoring_engine import score_single_criterion
 from backend.db import append_message, get_project, save_scoring_plan, upsert_checklist_item
@@ -340,8 +339,20 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
         target_scoring = [
             c
             for c in enabled_scoring
-            if c.score_status in ("pending", "failed")
-            or (c.awarded_score is not None and c.awarded_score <= 0.0)
+            if c.score_status in ("pending", "failed", "running")
+            or (
+                c.score_status == "scored"
+                and (
+                    c.awarded_score is None
+                    or c.awarded_score <= 0.0
+                    or (c.max_score > 0 and c.awarded_score < c.max_score * 0.85)
+                )
+            )
+            or (
+                c.score_status == "estimated"
+                and c.awarded_score is not None
+                and c.awarded_score <= 0.0
+            )
         ]
     else:
         target_scoring = enabled_scoring
