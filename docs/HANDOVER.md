@@ -2,7 +2,7 @@
 
 > **文档定位**：本文件为项目的**权威工程交接基准（Single Source of Truth）**。依据项目维护铁律，**每次阶段性开发或优化执行完毕后，必须通过全部自动化测试、同步更新本交接文档的架构说明与第八章《里程碑交接台账》，并提交同步至 GitHub 远端仓库。**
 
-- **当前版本**：`v0.7.0`
+- **当前版本**：`v0.8.0`
 - **主干分支**：`main`
 - **远端仓库**：`https://github.com/artxom/BidCheck.git`
 - **技术栈**：Python 3.11+ / FastAPI / SQLite (WAL) / lxml / PyMuPDF / AsyncOpenAI + React 19 / TypeScript / Vite 6 / Tailwind CSS v4 + PyInstaller (`--onedir`) + Inno Setup 6 (`BidGuard-Setup-x64.exe`) & GitHub Actions Windows CI
@@ -60,19 +60,22 @@
 | `launcher.py` | 独立桌面启动器：Windows 无控制台流重定向、SSL `certifi` 兜底、`runtime.json` 单实例复用、Edge/Chrome `--app=` 独立窗口与带图标 `tkinter` 控制窗、CI `--self-test`（含首启配置门禁与 JPEG/WebP/PDF/DOCX 冒烟） |
 | `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health` 含 `configured` 状态）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
 | `backend/config.py` | `resolve_runtime_paths` 源码/PyInstaller `_MEIPASS`/安装版 `.installed` 多模式路径解析、8 家主流模型供应商预设、参考单价目录（`MODEL_PRICING_RULES`）、视觉能力推断（`infer_vision_capability`）与四角色定义 |
-| `backend/schemas.py` | Pydantic 核心契约（`AppSettings` 含 `setup_completed`、`SetupStatus`、`ChecklistItem`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`） |
-| `backend/db.py` | SQLite WAL 连接池锁管理、强制配置就绪校验（`evaluate_setup_status` 与旧库平滑迁移）、项目 CRUD、检查项断点持久化、会话历史与 `token_ledger` 聚合统计 |
-| `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/`<a:blip>` 图片引用，章节树状态机保护（防普通 `附件：` 或标段子标题越权弹出章节点），结合目录 `PAGEREF` 锚定页码并懒转码压缩 JPEG |
-| `backend/parsers/pdf_parser.py` | 基于 PyMuPDF (`fitz`) 的 PDF 书签大纲/字号启发式分章（同步应用章级与标段层级保护）、文本表格提取与内嵌图按需转码 |
-| `backend/parsers/indexer.py` | 封面/标段元数据提取、6 类零 Token 确定性红线扫描器、合同过滤瘦身与全书紧凑骨架目录（`build_response_outline_summary`）、AST 版本化缓存 |
+| `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`SetupStatus`、`ChecklistItem`、`ScoringDocSummary`、`OverallScoringDimension`、`ScoringCriterionItem`、`ScoringPlan`、`ScoringSummary`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`） |
+| `backend/db.py` | SQLite WAL 连接池锁管理、强制配置就绪校验、自动增量列迁移（`scoring_doc_json` / `scoring_plan_json`）、项目 CRUD、检查项与评分项原子断点持久化、会话历史与 `token_ledger` 聚合统计 |
+| `backend/parsers/excel_parser.py` | 统一电子表格与内嵌 OLE2 工作簿解析器：支持 `.xlsx`/`.xlsm`（`openpyxl` 合并单元格展开与 `%` 百分比保留）、零依赖纯 Python OLE2 CFB 容器解包（`Package` / `\x01Ole10Native` / BIFF8 `.xls`）及 `.csv` 自动编码识别与智能表头行检测 |
+| `backend/parsers/template_comparator.py` | 招标内嵌 Excel 模板格式一致性确定性比对引擎：自动将招标附件模板与投标正文表格及内嵌 Excel 对齐，核查列数、缺列、多余列、列顺序、表头差异、固定行项、空白单元格与占位符，并自动跳过纯评分表与合计行正常留空 |
+| `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/`<a:blip>` 图片引用及 `word/embeddings/*`（`<w:object>` / `<o:OLEObject>`）内嵌 Excel 附件锚定，章节树状态机保护，结合目录 `PAGEREF` 锚定页码并懒转码压缩 JPEG |
+| `backend/parsers/pdf_parser.py` | 基于 PyMuPDF (`fitz`) 的 PDF 书签大纲/字号启发式分章、文本表格提取、PDF 嵌入式 Excel 附件提取与内嵌图按需转码 |
+| `backend/parsers/indexer.py` | 封面/标段元数据提取、7 类零 Token 确定性红线扫描器（含 `template_format_mismatch`）、合同过滤瘦身与全书紧凑骨架目录、混合检索器（同步索引内嵌 Excel）、AST v3 版本化缓存 |
 | `backend/llm/gateway.py` | `LLMGateway`（四角色路由、`/models` 能力与清单拉取、`reasoning_effort="low"` 与 HTTP 400 自动降级、`finish_reason="length"` 防盲目重试、实时单次遥测广播）与 `ProjectEventBus` |
-| `backend/llm/prompts.py` | 针对中国大陆招投标定制的四角色 System Prompts（规划、文本核查、视觉验图、报告总装、会话控制） |
-| `backend/agents/master_agent.py` | 0-Token 上传预检确认（`emit_document_precheck`）、双文档规划拆解、基于真实检索章节字数与角色单价的 `_estimate_plan_metrics` 预估、任务锁与 `/cancel` 取消控制 |
-| `backend/agents/worker_engine.py` | 异步并发逐项核查（含 `asyncio.CancelledError` 安全回退）、确定性致命占位符强制降级硬锁、按需多模态验图 |
-| `backend/agents/report_agent.py` | 全局响应统计、就绪度评分计算、封标风险结论汇编（含无 API 异常时的确定性兜底报告） |
-| `backend/exporters/html_exporter.py` | 真同源 React + Tailwind v4 单文件交互式静态 HTML 报告导出器：内联编译产物与 `#bidguard-report-snapshot` JSON、`source_key` 去重并发 WebP 转码缓存、路径脱敏与防脚本注入转义 |
-| `backend/exporters/docx_exporter.py` | 使用 `python-docx` 生成正式排版 Word 核查报告（保留接口向后兼容） |
-| `backend/exporters/xlsx_exporter.py` | 使用 `openpyxl` 生成双 Sheet Excel 整改销项表（保留接口向后兼容） |
+| `backend/llm/prompts.py` | 针对中国大陆招投标定制的多角色 System Prompts（规划、文本核查、视觉验图、双层评分体系规划、分工模拟评标、报告总装、会话控制） |
+| `backend/agents/scoring_engine.py` | 三级评分表获取与多 Agent 分工评分引擎（独立上传 Excel → 招标文件按标段提取 → 行业惯例加权构思）、双文档联合检索评分（同步检索招标要求与投标响应）、边界钳制、视觉验图与确定性加权汇总（`aggregate_scoring_summary`） |
+| `backend/agents/master_agent.py` | 0-Token 上传预检确认（含内嵌 Excel 模板比对与评分表状态）、双文档规划拆解、双层评分表构建、基于真实检索章节字数与角色单价的 `_estimate_plan_metrics` 预估、任务锁与 `/cancel` 取消控制 |
+| `backend/agents/worker_engine.py` | 异步并发逐项核查与并发分工评分（含 `asyncio.CancelledError` 安全回退）、确定性致命占位符与模板格式不一致硬锁、按需多模态验图 |
+| `backend/agents/report_agent.py` | 全局响应统计、模板比对汇总、加权模拟评分总装、就绪度评分与封标风险结论汇编（含无 API 异常时的确定性兜底报告） |
+| `backend/exporters/html_exporter.py` | 真同源 React + Tailwind v4 单文件交互式静态 HTML 报告导出器：内联编译产物与 `#bidguard-report-snapshot` JSON（含评分汇总、模板比对与内嵌 Excel）、`source_key` 去重并发 WebP 转码缓存、路径脱敏（含 `scoring_doc`）与防脚本注入转义 |
+| `backend/exporters/docx_exporter.py` | 使用 `python-docx` 生成正式排版 Word 核查报告（含醒目模拟评分总览、技术/总评分明细及招标 Excel 模板比对） |
+| `backend/exporters/xlsx_exporter.py` | 使用 `openpyxl` 生成多 Sheet Excel 整改销项表（条款整改、形式预警、模拟评分表、模板格式比对） |
 | `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf` / `PIL` WebP / VC++ 运行库 DLL）、`packaging/bidguard.iss`（Inno Setup 单文件中文安装程序）与一键构建 `BidGuard-Setup-x64.exe` + `BidGuard-Windows-x64.zip` |
 | `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → Inno Setup 编译 → 自动发布 `BidGuard-Setup-x64.exe` 与 `BidGuard-Windows-x64.zip` 至 GitHub Release |
 | `backend/routers/*.py` | `projects.py`（8MB 流式上传、样本挂载、章节/图片预览）、`chat_stream.py`（对话、运行、SSE）、`reports.py`（导出）、`settings.py`（配置与连通性测试） |
@@ -88,11 +91,11 @@
 | `frontend/src/App.tsx` | 全局布局状态编排（支持工作台三栏在线模式与离线双栏交互报告模式）、`EventSource` 实时事件订阅、全局快捷键（`⌘,`、`⌘\`） |
 | `frontend/src/components/TopToolbar.tsx` | 顶栏：侧栏开关、项目/标段/离线报告徽章、居中实时遥测胶囊与模型用量浮层、一键「导出报告」HTML 下载、深浅色切换、设置入口 |
 | `frontend/src/components/Sidebar.tsx` | 左栏：macOS Source List 风格项目列表、状态指示点、缓存占用展示与一键清理 |
-| `frontend/src/components/MasterChatPane.tsx` | 中栏：双文档槽与 Master 会话流（支持在线指令交互与离线只读快照联跳、`导出报告` 一键导出） |
+| `frontend/src/components/MasterChatPane.tsx` | 中栏：双文档槽（含招标内嵌 Excel 数量提示）+ 独立评分表上传条（`.xlsx/.xlsm/.xls/.csv` 拖拽/选择/移除）与 Master 会话流 |
 | `frontend/src/components/InspectorPane.tsx` | 右栏容器：`实况` / `报告` / `原文` 三段式 macOS 分段控制器（自适应在线分屏与离线全宽布局） |
-| `frontend/src/components/LiveRunView.tsx` | 实况视图：可折叠形式预警卡片、五大维度分组清单、自定义 macOS 复选框（只读快照态自动锁定）与实时核查状态 |
-| `frontend/src/components/ReportView.tsx` | 报告视图：封标结论与就绪度评分卡、四宫格统计、完整优先整改项、多维筛选胶囊与整改建议 |
-| `frontend/src/components/EvidenceView.tsx` | 原文视图：条款对照卡（含视觉核验与整改建议）、章节快速跳转、原文段落、支持展开 `>35` 行长表格、扫描件画廊与全屏灯箱（支持 `Esc` 关闭） |
+| `frontend/src/components/LiveRunView.tsx` | 实况视图：可折叠形式预警卡片、实时评分表任务区（总评分权重与逐项打分进度）、五大维度分组清单与自定义 macOS 复选框 |
+| `frontend/src/components/ReportView.tsx` | 报告视图：顶部醒目「模拟最终评分」Hero 卡片（最终综合评分、评级、来源、技术标得分与总评分表加权维度进度条）、封标结论与就绪度卡、优先整改项、`评分明细` / `模板比对` / `问题` / `红线` / `形式` 多维筛选 |
+| `frontend/src/components/EvidenceView.tsx` | 原文视图：条款/评分项对照卡（含招标要求证据、打分理由与提分建议）、章节快速跳转、原文段落、支持展开长表格、内嵌 Excel 工作表渲染、扫描件画廊与全屏灯箱 |
 | `frontend/src/utils/setupHelpers.ts` | 前端配置完整性校验与智能模型推荐辅助模块（验证 Base URL / API Key / 四角色绑定、自动对齐供应商与模型） |
 | `frontend/src/components/ModelPicker.tsx` | 共享可搜索 macOS 模型下拉选择器（支持实时 `/models` 列表、预设常用模型兜底、手动输入模型 ID、`VL` 标识与单价联动） |
 | `frontend/src/components/SetupGate.tsx` | 强制首次初始化配置门禁：两步式原生向导（第一步「配置 API」→ 第二步「选择模型」），未完成前严禁进入主工作台，支持浅色/深色/自动外观 |
@@ -125,13 +128,14 @@
 | `GET / DELETE` | `/api/projects/{id}` | 获取项目完整详情 / 中止在途任务并删除项目及关联缓存 |
 | `GET` | `/api/workspace-samples` | 列出工作区根目录可直接零拷贝挂载的本地示例标书 |
 | `POST` | `/api/projects/{id}/documents/upload` | `8MB` 分块流式上传 `.docx` / `.pdf`（双文档齐备后输出 0-Token 预检确认卡，不自动偷跑大模型） |
-| `POST` | `/api/projects/{id}/documents/mount-local` | 直接挂载工作区本地大体积标书 |
+| `POST` | `/api/projects/{id}/documents/mount-local` | 直接挂载工作区本地大体积标书或本地评分表 `.xlsx/.xls/.csv` |
+| `POST / DELETE` | `/api/projects/{id}/scoring-table/upload` \| `/scoring-table` | `8MB` 流式上传独立评分表（`.xlsx/.xlsm/.xls/.csv`，0-Token 本地解析）或移除以回退至自动提取/行业惯例构建 |
 | `PATCH` | `/api/projects/{id}/checklist/{item_id}` | 启用或跳过单条核查项（同步重算计划预估） |
 | `POST` | `/api/projects/{id}/chat` | 向 Master Agent 发送自然语言指令 |
-| `POST` | `/api/projects/{id}/plan` | 显式触发或按指定标段生成核查清单（支持 `async_run=true` 异步可取消执行） |
-| `POST` | `/api/projects/{id}/run` | 启动后台并发核查（`recheck_only=true` 时仅复检问题项） |
+| `POST` | `/api/projects/{id}/plan` | 显式触发或按指定标段生成核查清单与双层评分体系（支持 `async_run=true` 异步可取消执行） |
+| `POST` | `/api/projects/{id}/run` | 启动后台并发核查与多 Agent 分工评分（`recheck_only=true` 时仅复检问题项与未评分/零分项） |
 | `POST` | `/api/projects/{id}/cancel` | 中止当前项目正在运行中的规划或核查后台任务 |
-| `GET` | `/api/projects/{id}/events` | **SSE 实时流**：推送 `telemetry`、`item_updated`、`checklist_replaced`、`chat_message`、`report_ready`、`doc_mounted` |
+| `GET` | `/api/projects/{id}/events` | **SSE 实时流**：推送 `telemetry`、`item_updated`、`checklist_replaced`、`scoring_plan_updated`、`chat_message`、`report_ready`、`doc_mounted` |
 | `GET` | `/api/projects/{id}/outline` | 获取响应文件目录大纲与固有红线扫描列表 |
 | `GET` | `/api/projects/{id}/sections/{sec_id}` | 获取指定章节原文段落、表格与图片 ID |
 | `GET` | `/api/projects/{id}/media/{media_id}` | 按需转码并返回章节内嵌扫描件 JPEG |
@@ -260,6 +264,33 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 8 — `v0.8.0`（2026-12-14）
+- **阶段目标**：补齐两大核心能力——① **招标文件内嵌 Excel 附件提取与投标格式一致性比对**（自动提取 Word/PDF 中内嵌的报价表等 Excel 模板，并与投标文件正文表格或内嵌附件对比列数、表头、顺序、固定行项与填报完整性）；② **独立评分表上传区、三级评分体系构建与多 Agent 分工模拟评分**（支持上传独立 Excel 评分表、自动从招标文件提取或按行业惯例构思，覆盖「总评分表含加权/报价/POC」与「技术评分表」，由多 Agent 分工联合检索招标与投标内容打分，并在报告顶部醒目展示评分情况与最终评分）。
+- **核心变更内容**：
+  1. **Word/PDF 内嵌 Excel 提取与模板格式比对引擎（`backend/parsers/excel_parser.py` / `template_comparator.py` / `docx_parser.py` / `pdf_parser.py` / `indexer.py` / `models.py`）**：
+     - 新增零新增第三方二进制依赖的 `excel_parser.py`：支持 `.xlsx`/`.xlsm`（`openpyxl` 合并单元格展开与 `%` 百分比保留）、纯 Python OLE2 CFB 解包器（兼容 `Package` 流、`\x01Ole10Native` 嵌入文件流及 Excel 97-2003 BIFF8 `.xls`）与多编码 `.csv`，内置智能表头行检测；
+     - 升级 `docx_parser.py`（`CURRENT_AST_VERSION = 3`）提取 `word/embeddings/*` 与 `<w:object>/<o:OLEObject>` 并精准锚定所属章节及页码，`pdf_parser.py` 同步提取 PDF 嵌入式 Excel 附件，`indexer.py` 将内嵌 Excel 纳入检索与招标摘要；修正 Word 表格「合计/总计」汇总行空单元格误报；
+     - 新增 `template_comparator.py`：自动将招标内嵌 Excel 模板（智能跳过纯评分表）与投标正文表格及内嵌 Excel 匹配，精确识别列数不一致、缺列、新增列、列序调换、表头表述变化、模板预设行缺失、空白漏填与占位符，并自动降权通用列（`序号/备注`）防误匹配；同步输出 `TemplateFormatComparison` 与 `template_format_mismatch` 确定性红线。
+  2. **三级双层评分体系与多 Agent 分工评分引擎（`backend/agents/scoring_engine.py` / `master_agent.py` / `worker_engine.py` / `report_agent.py` / `llm/prompts.py` / `schemas.py` / `db.py` / `routers/projects.py`）**：
+     - 新增 `POST /api/projects/{id}/scoring-table/upload` 与 `DELETE /api/projects/{id}/scoring-table`（0-Token 本地解析，支持 `.xlsx/.xlsm/.xls/.csv`），SQLite `projects` 表平滑自动迁移 `scoring_doc_json` 与 `scoring_plan_json` 列；
+     - 实现三级获取优先级：① 用户独立上传评分表（含多 Sheet `总评分表 + 技术评分表` 防重复计分兜底）→ ② 从招标文件按目标标段精准提取 → ③ 招标文件无明确评分表时按政企招标行业惯例构思加权总评分表与技术评分表；
+     - 多 Agent 并发分工评分（`score_single_criterion`）：每个评分项同步检索《招标文件》对应要求与《投标文件》对应响应内容，按需调用视觉模型核验证照/案例扫描件，对超界分值严格钳制并对报价表留空/待补充施加零分硬锁，透明区分「实评」与「基准估算/待现场（报价、POC）」，通过 `aggregate_scoring_summary` 完成精确加权汇总。
+  3. **工作台评分表上传区、醒目报告总评卡片与全格式导出同步（`MasterChatPane.tsx` / `ReportView.tsx` / `LiveRunView.tsx` / `EvidenceView.tsx` / `InspectorPane.tsx` / `App.tsx` / `exporters/*.py`）**：
+     - 在中栏顶部双文档槽下方新增克制纤薄的 macOS 风格「评分表上传条」（支持拖拽、文件选择、工作区样本与一键移除），浅色/深色/窄窗口零溢出；
+     - 在 `ReportView` 顶部置顶醒目展示 **「模拟最终评分」Hero 卡片**（大号最终综合评分、评级、来源徽标、技术标得分、实评项得分与总评分表各加权维度进度条），新增 `评分明细` 与 `模板比对` 筛选视图，点击条目直跳 `EvidenceView` 查看评分依据、招标要求证据、原文与内嵌 Excel 渲染；
+     - 离线单文件 HTML 报告（同步脱敏 `scoring_doc.metadata.source_path`）、Word 报告（`.docx`）与 Excel 销项表（`.xlsx`）全部同步输出模拟评分总览与模板格式比对表；升级版本号至 `v0.8.0`，`.gitignore` 增补 `*.xls` / `*.xlsm`。
+- **涉及主要文件**：
+  - 新增：`backend/parsers/excel_parser.py`、`backend/parsers/template_comparator.py`、`backend/agents/scoring_engine.py`、`tests/test_excel_and_scoring.py`
+  - 修改：`backend/parsers/models.py`、`backend/parsers/docx_parser.py`、`backend/parsers/pdf_parser.py`、`backend/parsers/indexer.py`、`backend/schemas.py`、`backend/db.py`、`backend/config.py`、`backend/llm/prompts.py`、`backend/agents/master_agent.py`、`backend/agents/worker_engine.py`、`backend/agents/report_agent.py`、`backend/routers/projects.py`、`backend/exporters/html_exporter.py`、`backend/exporters/docx_exporter.py`、`backend/exporters/xlsx_exporter.py`、`frontend/src/types.ts`、`frontend/src/api.ts`、`frontend/src/App.tsx`、`frontend/src/components/MasterChatPane.tsx`、`frontend/src/components/InspectorPane.tsx`、`frontend/src/components/LiveRunView.tsx`、`frontend/src/components/ReportView.tsx`、`frontend/src/components/EvidenceView.tsx`、`pyproject.toml`、`packaging/bidguard.iss`、`.gitignore`、`README.md`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npm run build)` TypeScript 检查与 Vite 生产单文件打包零报错通过
+  - `.venv/bin/pytest -v` 18 项全量自动化测试通过（涵盖 OOXML `.xlsx` / OLE2 `Package` / `\x01Ole10Native` / BIFF8 `.xls` / GB18030 `.csv` 提取、模板一致/缺列/换序/占位符/防误匹配比对、三级评分表获取、多 Agent 双文档分工评分加权汇总、HTML/DOCX/XLSX 导出脱敏与旧版 SQLite 自动迁移）
+  - Headless Microsoft Edge 实测导出单文件静态 HTML 报告完整渲染，确认「模拟最终评分」Hero 卡片、总评分表加权维度、评分明细与模板比对 DOM 零报错呈现
+- **已知边界与下一阶段建议**：
+  - 报价分（依赖全量竞争对手报价基准价）与现场 POC 演示分在单标自检模式下透明标记为「估算」或「待现场评定」，后续可支持用户在评分表卡片上手动录入模拟报价基准价或微调权重并即时重算总分。
+
+---
 
 ### Milestone 7 — `v0.7.0`（2026-12-12）
 - **阶段目标**：交付**真正零环境依赖的 Windows 独立可执行软件**（提供单文件图形安装版 `BidGuard-Setup-x64.exe` 与绿色便携版 `BidGuard-Windows-x64.zip` 双形态），并实现**强制首启大模型 API 与角色模型选择配置门禁**——打开软件后必须填写自己的大模型 API 并完成各角色模型选择配置，方能解锁进入主工作台。

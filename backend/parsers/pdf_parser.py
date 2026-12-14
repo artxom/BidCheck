@@ -11,7 +11,15 @@ import pymupdf as fitz  # PyMuPDF
 from PIL import Image
 
 from backend.config import MEDIA_CACHE_DIR, ensure_data_dirs
-from backend.parsers.models import CURRENT_AST_VERSION, DocumentAST, MediaRef, SectionNode, TableBlock
+from backend.parsers.excel_parser import is_likely_spreadsheet_bytes, parse_excel_bytes
+from backend.parsers.models import (
+    CURRENT_AST_VERSION,
+    DocumentAST,
+    EmbeddedSpreadsheet,
+    MediaRef,
+    SectionNode,
+    TableBlock,
+)
 
 CN_CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十百0-9]+[章节篇部分][\s：:、.]*\S*")
 CN_APPENDIX_RE = re.compile(r"^附件\s*[0-9一二三四五六七八九十]+[\s：:、.]+\S*")
@@ -210,6 +218,31 @@ def parse_pdf(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST:
         except Exception:
             pass
 
+    embedded_spreadsheets: list[EmbeddedSpreadsheet] = []
+    try:
+        emb_names = doc.embfile_names() if hasattr(doc, "embfile_names") else []
+        for idx, ename in enumerate(emb_names, start=1):
+            try:
+                raw_bytes = doc.embfile_get(ename)
+                if raw_bytes and is_likely_spreadsheet_bytes(raw_bytes, ename):
+                    att_id = f"xls_{idx:04d}"
+                    parsed = parse_excel_bytes(
+                        raw_bytes=raw_bytes,
+                        filename=ename,
+                        attachment_id=att_id,
+                        source_key=f"pdf_emb:{ename}",
+                        section_id=sections[0].section_id,
+                        breadcrumb=sections[0].breadcrumb,
+                        page_hint="P1",
+                        context_text=f"PDF 内嵌表格附件 ({ename})",
+                    )
+                    embedded_spreadsheets.append(parsed)
+                    sections[0].embedded_spreadsheets.append(att_id)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
     doc.close()
 
     for i, sec in enumerate(sections):
@@ -232,10 +265,12 @@ def parse_pdf(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST:
         total_chars=total_chars,
         total_tables=tbl_counter,
         total_images=len(media_index),
+        total_embedded_spreadsheets=len(embedded_spreadsheets),
         cover_lines=cover_lines,
         toc_entries=toc_entries,
         sections=sections,
         media_index=media_index,
+        embedded_spreadsheets=embedded_spreadsheets,
     )
 
 

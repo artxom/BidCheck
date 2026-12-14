@@ -7,6 +7,8 @@ import type {
   DeterministicFinding,
   InspectionReport,
   OutlineSectionLite,
+  ScoringCriterionItem,
+  ScoringPlan,
 } from '../types';
 
 export type InspectorTab = 'live' | 'report' | 'evidence';
@@ -16,14 +18,17 @@ interface InspectorPaneProps {
   activeTab: InspectorTab;
   onChangeTab: (t: InspectorTab) => void;
   checklist: ChecklistItem[];
+  scoringPlan?: ScoringPlan | null;
   report: InspectionReport | null;
   deterministicFindings: DeterministicFinding[];
   outline: OutlineSectionLite[];
   isRunning: boolean;
   selectedItem: ChecklistItem | null;
+  selectedCriterion?: ScoringCriterionItem | null;
   selectedSectionId: string | null;
   onToggleItem: (itemId: string, enabled: boolean) => void;
   onInspectEvidence: (item: ChecklistItem | null, sectionId?: string) => void;
+  onInspectCriterion?: (criterion: ScoringCriterionItem, sectionId?: string) => void;
   onSelectSectionId: (secId: string) => void;
   readOnly?: boolean;
   fullWidth?: boolean;
@@ -34,20 +39,24 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   activeTab,
   onChangeTab,
   checklist,
+  scoringPlan = null,
   report,
   deterministicFindings,
   outline,
   isRunning,
   selectedItem,
+  selectedCriterion = null,
   selectedSectionId,
   onToggleItem,
   onInspectEvidence,
+  onInspectCriterion,
   onSelectSectionId,
   readOnly = false,
   fullWidth = false,
 }) => {
+  const totalLiveBadge = checklist.length + (scoringPlan?.criteria?.length ?? 0);
   const tabs: { key: InspectorTab; label: string; badge?: number }[] = [
-    { key: 'live', label: '实况', badge: checklist.length || undefined },
+    { key: 'live', label: '实况', badge: totalLiveBadge || undefined },
     {
       key: 'report',
       label: '报告',
@@ -100,11 +109,13 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
       {activeTab === 'live' && (
         <LiveRunView
           checklist={checklist}
+          scoringPlan={scoringPlan}
           deterministicFindings={deterministicFindings}
           isRunning={isRunning}
           readOnly={readOnly}
           onToggleItem={onToggleItem}
           onInspectEvidence={onInspectEvidence}
+          onInspectCriterion={onInspectCriterion}
         />
       )}
 
@@ -112,7 +123,9 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
         <ReportView
           report={report}
           checklist={checklist}
+          scoringPlan={scoringPlan}
           onInspectEvidence={onInspectEvidence}
+          onInspectCriterion={onInspectCriterion}
         />
       )}
 
@@ -120,6 +133,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
         <EvidenceView
           projectId={projectId}
           selectedItem={selectedItem}
+          selectedCriterion={selectedCriterion}
           selectedSectionId={selectedSectionId}
           outline={outline}
           onSelectSectionId={onSelectSectionId}

@@ -13,9 +13,11 @@ from lxml import etree
 from PIL import Image
 
 from backend.config import MEDIA_CACHE_DIR, ensure_data_dirs
+from backend.parsers.excel_parser import is_likely_spreadsheet_bytes, parse_excel_bytes
 from backend.parsers.models import (
     CURRENT_AST_VERSION,
     DocumentAST,
+    EmbeddedSpreadsheet,
     EmptyCellAlert,
     MediaRef,
     SectionNode,
@@ -34,6 +36,7 @@ W_ID = f"{{{W_NS}}}id"
 W_NAME = f"{{{W_NS}}}name"
 W_TYPE = f"{{{W_NS}}}type"
 R_EMBED = f"{{{R_NS}}}embed"
+R_ID = f"{{{R_NS}}}id"
 
 EMU_PER_PX = 9525  # 914400 EMU/inch @ 96 DPI
 
@@ -111,6 +114,95 @@ def _parse_rels(zf: zipfile.ZipFile, rels_path: str = "word/_rels/document.xml.r
                 norm = os.path.normpath(os.path.join("word", norm)).replace("\\", "/")
             rels_map[rid] = norm
     return rels_map
+
+
+def _parse_embedded_rels(
+    zf: zipfile.ZipFile, rels_path: str = "word/_rels/document.xml.rels"
+) -> dict[str, str]:
+    """Return rId -> normalized zip path for embedded OLE objects / Excel packages."""
+    emb_map: dict[str, str] = {}
+    if rels_path not in zf.namelist():
+        return emb_map
+    root = etree.fromstring(zf.read(rels_path))
+    for rel in root.findall(f"{{{REL_NS}}}Relationship"):
+        rid = rel.get("Id", "")
+        rtype = rel.get("Type", "")
+        target = rel.get("Target", "")
+        target_mode = (rel.get("TargetMode") or "").lower()
+        if not rid or not target or target_mode == "external":
+            continue
+        t_low = target.lower()
+        if (
+            rtype.endswith("/package")
+            or rtype.endswith("/oleObject")
+            or "embeddings/" in t_low
+            or t_low.endswith((".xlsx", ".xlsm", ".xls", ".csv"))
+        ):
+            norm = target.lstrip("/")
+            if not norm.startswith("word/"):
+                norm = os.path.normpath(os.path.join("word", norm)).replace("\\", "/")
+            emb_map[rid] = norm
+    return emb_map
+
+
+def _read_embedded_blobs(zf: zipfile.ZipFile, embedded_rels: dict[str, str]) -> dict[str, bytes]:
+    """Read raw bytes of candidate embedded Excel/OLE files from the .docx ZIP archive."""
+    blobs: dict[str, bytes] = {}
+    candidate_names = set(embedded_rels.values())
+    for name in zf.namelist():
+        n_low = name.lower()
+        if n_low.startswith("word/embeddings/") or n_low.endswith((".xlsx", ".xlsm", ".xls")):
+            candidate_names.add(name)
+    names_set = set(zf.namelist())
+    for cname in sorted(candidate_names):
+        if cname in names_set:
+            try:
+                blobs[cname] = zf.read(cname)
+            except Exception:
+                continue
+    return blobs
+
+
+def _extract_embedded_spreadsheets_from_element(
+    el: etree._Element,
+    embedded_rels: dict[str, str],
+    embedded_blobs: dict[str, bytes],
+    seen_source_keys: set[str],
+    spreadsheets: list[EmbeddedSpreadsheet],
+    xls_counter: list[int],
+    section_id: str,
+    breadcrumb: str,
+    context_text: str,
+) -> list[str]:
+    """Detect any embedded Excel attachment referenced within an XML paragraph or table element."""
+    if not embedded_rels or not embedded_blobs:
+        return []
+    found_ids: list[str] = []
+    for node in el.iter():
+        rid = node.get(R_ID) or node.get(R_EMBED) or ""
+        if not rid or rid not in embedded_rels:
+            continue
+        zip_target = embedded_rels[rid]
+        if zip_target in seen_source_keys or zip_target not in embedded_blobs:
+            continue
+        raw_bytes = embedded_blobs[zip_target]
+        if not is_likely_spreadsheet_bytes(raw_bytes, zip_target):
+            continue
+        seen_source_keys.add(zip_target)
+        xls_counter[0] += 1
+        att_id = f"xls_{xls_counter[0]:04d}"
+        parsed = parse_excel_bytes(
+            raw_bytes=raw_bytes,
+            filename=Path(zip_target).name,
+            attachment_id=att_id,
+            source_key=zip_target,
+            section_id=section_id,
+            breadcrumb=breadcrumb,
+            context_text=context_text,
+        )
+        spreadsheets.append(parsed)
+        found_ids.append(att_id)
+    return found_ids
 
 
 def _parse_app_pages(zf: zipfile.ZipFile) -> int:
@@ -265,11 +357,14 @@ def _parse_table(
     headers = rows_grid[0] if rows_grid else []
     empty_alerts: list[EmptyCellAlert] = []
 
-    # Detect empty cells in structured tables (skipping tiny 1-row tables or pure layout tables)
+    # Detect empty cells in structured tables (skipping tiny 1-row tables, pure layout tables, or filled summary/total rows)
+    _summary_prefixes = ("合计", "总计", "小计", "总报价", "项目报价", "大写", "小写")
     if len(rows_grid) >= 2 and max_cols >= 2:
         for r_idx, r in enumerate(rows_grid[1:], start=1):
-            non_empty_in_row = [c for c in r if c.strip()]
+            non_empty_in_row = [c.strip() for c in r if c.strip()]
             if not non_empty_in_row:
+                continue
+            if any(non_empty_in_row[0].startswith(p) for p in _summary_prefixes) and len(non_empty_in_row) >= 2:
                 continue
             row_ctx = " | ".join(c for c in r[:2] if c)[:60]
             for c_idx, val in enumerate(r):
@@ -318,6 +413,8 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
     with zipfile.ZipFile(path, "r") as zf:
         styles_map = _parse_styles(zf)
         rels_map = _parse_rels(zf)
+        embedded_rels = _parse_embedded_rels(zf)
+        embedded_blobs = _read_embedded_blobs(zf, embedded_rels)
         app_pages = _parse_app_pages(zf)
         headers_footers = _extract_headers_footers(zf)
 
@@ -383,6 +480,9 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
     sections: list[SectionNode] = []
     media_index: dict[str, MediaRef] = {}
     media_counter = [0]
+    embedded_spreadsheets: list[EmbeddedSpreadsheet] = []
+    seen_embedded_keys: set[str] = set()
+    xls_counter = [0]
     table_counter = 0
     sec_counter = 0
 
@@ -527,6 +627,19 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                     )
                     if imgs:
                         current_section.media_ids.extend(imgs)
+                    xls_ids = _extract_embedded_spreadsheets_from_element(
+                        block,
+                        embedded_rels,
+                        embedded_blobs,
+                        seen_embedded_keys,
+                        embedded_spreadsheets,
+                        xls_counter,
+                        current_section.section_id,
+                        current_section.breadcrumb,
+                        context_text=txt,
+                    )
+                    if xls_ids:
+                        current_section.embedded_spreadsheets.extend(xls_ids)
                     continue
 
                 # Regular body paragraph
@@ -544,6 +657,20 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                 )
                 if imgs:
                     current_section.media_ids.extend(imgs)
+
+                xls_ids = _extract_embedded_spreadsheets_from_element(
+                    block,
+                    embedded_rels,
+                    embedded_blobs,
+                    seen_embedded_keys,
+                    embedded_spreadsheets,
+                    xls_counter,
+                    current_section.section_id,
+                    current_section.breadcrumb,
+                    context_text=txt or current_section.title,
+                )
+                if xls_ids:
+                    current_section.embedded_spreadsheets.extend(xls_ids)
 
                 if txt:
                     if current_section.level == 0 and len(cover_lines) < 35:
@@ -565,6 +692,42 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                 )
                 current_section.tables.append(tbl_block)
                 current_section.char_count += len(tbl_block.markdown)
+
+                xls_ids = _extract_embedded_spreadsheets_from_element(
+                    block,
+                    embedded_rels,
+                    embedded_blobs,
+                    seen_embedded_keys,
+                    embedded_spreadsheets,
+                    xls_counter,
+                    current_section.section_id,
+                    current_section.breadcrumb,
+                    context_text=current_section.title,
+                )
+                if xls_ids:
+                    current_section.embedded_spreadsheets.extend(xls_ids)
+
+    # Sweep any unreferenced embedded Excel files in word/embeddings/ so none are missed
+    for zip_target, raw_bytes in sorted(embedded_blobs.items()):
+        if zip_target in seen_embedded_keys:
+            continue
+        if not is_likely_spreadsheet_bytes(raw_bytes, zip_target):
+            continue
+        seen_embedded_keys.add(zip_target)
+        xls_counter[0] += 1
+        att_id = f"xls_{xls_counter[0]:04d}"
+        anchor_sec = sections[0]
+        parsed = parse_excel_bytes(
+            raw_bytes=raw_bytes,
+            filename=Path(zip_target).name,
+            attachment_id=att_id,
+            source_key=zip_target,
+            section_id=anchor_sec.section_id,
+            breadcrumb=anchor_sec.breadcrumb,
+            context_text=f"文档内嵌表格附件 ({Path(zip_target).name})",
+        )
+        embedded_spreadsheets.append(parsed)
+        anchor_sec.embedded_spreadsheets.append(att_id)
 
     # Pass 3: Fallback TOC Title -> Section Page Matching (if bookmark names changed on save)
     if toc_entries:
@@ -594,6 +757,7 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
             sec.page_start = last_known_page
 
     # Compute page_end from next section's page_start
+    xls_by_id = {x.attachment_id: x for x in embedded_spreadsheets}
     for i, sec in enumerate(sections):
         next_page = total_pages
         for j in range(i + 1, len(sections)):
@@ -612,6 +776,9 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
             for mid in tbl.media_ids:
                 if mid in media_index:
                     media_index[mid].page_hint = p_label
+        for xid in sec.embedded_spreadsheets:
+            if xid in xls_by_id:
+                xls_by_id[xid].page_hint = p_label
 
     total_chars = sum(s.char_count for s in sections)
     return DocumentAST(
@@ -626,11 +793,13 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
         total_chars=total_chars,
         total_tables=table_counter,
         total_images=len(media_index),
+        total_embedded_spreadsheets=len(embedded_spreadsheets),
         cover_lines=cover_lines,
         headers_footers=headers_footers,
         toc_entries=toc_entries,
         sections=sections,
         media_index=media_index,
+        embedded_spreadsheets=embedded_spreadsheets,
     )
 
 

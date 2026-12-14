@@ -32,6 +32,9 @@ from backend.schemas import (
     ProjectDetail,
     ProviderConfig,
     RoleRouteConfig,
+    ScoringCriterionItem,
+    ScoringDocSummary,
+    ScoringPlan,
     SetupStatus,
     TelemetrySnapshot,
 )
@@ -72,6 +75,8 @@ def init_db() -> None:
                 target_lot TEXT NOT NULL DEFAULT '',
                 tender_doc_json TEXT,
                 response_doc_json TEXT,
+                scoring_doc_json TEXT,
+                scoring_plan_json TEXT,
                 report_json TEXT,
                 telemetry_json TEXT NOT NULL
             );
@@ -112,6 +117,14 @@ def init_db() -> None:
             );
             """
         )
+        # Forward-compatible migration for pre-v0.8.0 SQLite databases
+        existing_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "scoring_doc_json" not in existing_cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN scoring_doc_json TEXT")
+        if "scoring_plan_json" not in existing_cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN scoring_plan_json TEXT")
         conn.commit()
         conn.close()
 
@@ -319,7 +332,7 @@ def list_projects() -> list[dict[str, Any]]:
     with _DB_LOCK:
         conn = get_conn()
         rows = conn.execute(
-            "SELECT id, name, created_at, updated_at, stage, target_lot, tender_doc_json, response_doc_json, telemetry_json FROM projects ORDER BY updated_at DESC"
+            "SELECT id, name, created_at, updated_at, stage, target_lot, tender_doc_json, response_doc_json, scoring_doc_json, telemetry_json FROM projects ORDER BY updated_at DESC"
         ).fetchall()
         conn.close()
 
@@ -336,6 +349,7 @@ def list_projects() -> list[dict[str, Any]]:
                 "target_lot": r["target_lot"],
                 "has_tender": bool(r["tender_doc_json"]),
                 "has_response": bool(r["response_doc_json"]),
+                "has_scoring": bool(r["scoring_doc_json"]),
                 "progress_pct": tel.get("progress_pct", 0.0),
                 "total_tokens": tel.get("total_tokens", 0),
             }
@@ -362,6 +376,8 @@ def get_project(project_id: str) -> ProjectDetail | None:
 
     tender_doc = DocumentSummary.model_validate_json(row["tender_doc_json"]) if row["tender_doc_json"] else None
     response_doc = DocumentSummary.model_validate_json(row["response_doc_json"]) if row["response_doc_json"] else None
+    scoring_doc = ScoringDocSummary.model_validate_json(row["scoring_doc_json"]) if row["scoring_doc_json"] else None
+    scoring_plan = ScoringPlan.model_validate_json(row["scoring_plan_json"]) if row["scoring_plan_json"] else None
     report = InspectionReport.model_validate_json(row["report_json"]) if row["report_json"] else None
     telemetry = TelemetrySnapshot.model_validate_json(row["telemetry_json"])
     checklist = [ChecklistItem.model_validate_json(cr["data_json"]) for cr in chk_rows]
@@ -387,6 +403,8 @@ def get_project(project_id: str) -> ProjectDetail | None:
         target_lot=row["target_lot"],
         tender_doc=tender_doc,
         response_doc=response_doc,
+        scoring_doc=scoring_doc,
+        scoring_plan=scoring_plan,
         telemetry=telemetry,
         checklist=checklist,
         report=report,
@@ -451,6 +469,41 @@ def upsert_checklist_item(project_id: str, item: ChecklistItem) -> None:
         )
         conn.commit()
         conn.close()
+
+
+def save_scoring_plan(project_id: str, plan: ScoringPlan | None) -> None:
+    update_project_fields(
+        project_id,
+        scoring_plan_json=plan.model_dump_json() if plan is not None else None,
+    )
+
+
+def update_scoring_criterion(project_id: str, updated: ScoringCriterionItem) -> ScoringPlan | None:
+    """Atomically update one criterion inside projects.scoring_plan_json under _DB_LOCK."""
+    with _DB_LOCK:
+        conn = get_conn()
+        row = conn.execute(
+            "SELECT scoring_plan_json FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if not row or not row["scoring_plan_json"]:
+            conn.close()
+            return None
+        plan = ScoringPlan.model_validate_json(row["scoring_plan_json"])
+        replaced = False
+        for i, c in enumerate(plan.criteria):
+            if c.criterion_id == updated.criterion_id:
+                plan.criteria[i] = updated
+                replaced = True
+                break
+        if not replaced:
+            plan.criteria.append(updated)
+        conn.execute(
+            "UPDATE projects SET scoring_plan_json = ?, updated_at = ? WHERE id = ?",
+            (plan.model_dump_json(), now_iso(), project_id),
+        )
+        conn.commit()
+        conn.close()
+        return plan
 
 
 def append_message(

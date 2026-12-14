@@ -52,10 +52,86 @@ def build_docx_report(proj: ProjectDetail) -> Path:
 
     meta_p = doc.add_paragraph()
     meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    score_meta = (
+        f"    |    模拟最终评分：{rep.scoring_summary.final_score:g}/{rep.scoring_summary.final_max_score:g}（{rep.scoring_summary.grade_label}）"
+        if rep.scoring_summary
+        else ""
+    )
     r_meta = meta_p.add_run(
-        f"目标标段：{proj.target_lot or '全标段'}    |    就绪度评分：{rep.readiness_score}/100    |    生成时间：{rep.generated_at[:19].replace('T', ' ')}"
+        f"目标标段：{proj.target_lot or '全标段'}{score_meta}    |    就绪度：{rep.readiness_score}/100    |    生成时间：{rep.generated_at[:19].replace('T', ' ')}"
     )
     _set_cn_font(r_meta, size_pt=9.5, color=RGBColor(0x6E, 0x6E, 0x73))
+
+    # Prominent Scoring Overview Section
+    if rep.scoring_summary:
+        ss = rep.scoring_summary
+        hs = doc.add_paragraph()
+        _set_cn_font(hs.add_run("【模拟评分总览】"), size_pt=13.5, bold=True, color=RGBColor(0x00, 0x7A, 0xFF))
+        sp_score = doc.add_paragraph()
+        _set_cn_font(sp_score.add_run("最终综合评分："), size_pt=11.5, bold=True)
+        _set_cn_font(
+            sp_score.add_run(f"{ss.final_score:g} / {ss.final_max_score:g} 分（{ss.grade_label}）"),
+            size_pt=12.5,
+            bold=True,
+            color=RGBColor(0x00, 0x7A, 0xFF),
+        )
+        _set_cn_font(
+            sp_score.add_run(
+                f"    来源：{ss.source_label}"
+                + (f"  |  技术标得分：{ss.technical_score:g}/{ss.technical_max_score:g}" if ss.technical_max_score > 0 else "")
+            ),
+            size_pt=9.5,
+            color=RGBColor(0x6E, 0x6E, 0x73),
+        )
+        if ss.source_note:
+            sn_p = doc.add_paragraph()
+            _set_cn_font(sn_p.add_run(f"说明：{ss.source_note}"), size_pt=9, color=RGBColor(0x6E, 0x6E, 0x73))
+
+        if ss.dimension_summaries:
+            dim_tbl = doc.add_table(rows=1, cols=5)
+            dim_tbl.style = "Table Grid"
+            dim_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            for idx, text in enumerate(["总评分维度", "原始得分 / 满分", "权重", "加权得分 / 满分", "状态说明"]):
+                _set_cn_font(dim_tbl.rows[0].cells[idx].paragraphs[0].add_run(text), size_pt=9.5, bold=True)
+            for ds in ss.dimension_summaries:
+                rc = dim_tbl.add_row().cells
+                vals = [
+                    ds.name,
+                    f"{ds.raw_scored:g} / {ds.raw_max_score:g}",
+                    f"{int(round(ds.weight * 100))}%",
+                    f"{ds.weighted_score:g} / {ds.weighted_max_score:g}",
+                    ds.note or "实评",
+                ]
+                for idx, v in enumerate(vals):
+                    _set_cn_font(rc[idx].paragraphs[0].add_run(v), size_pt=9)
+
+        if proj.scoring_plan and proj.scoring_plan.criteria:
+            doc.add_paragraph()
+            sub_h = doc.add_paragraph()
+            _set_cn_font(sub_h.add_run("评分项逐条得分明细（技术评分表与总评分表）"), size_pt=11, bold=True)
+            sc_tbl = doc.add_table(rows=1, cols=5)
+            sc_tbl.style = "Table Grid"
+            for idx, text in enumerate(["所属表 / 类别", "评分项", "得分 / 满分", "档位", "打分依据与提分建议"]):
+                _set_cn_font(sc_tbl.rows[0].cells[idx].paragraphs[0].add_run(text), size_pt=9, bold=True)
+            for sc in proj.scoring_plan.criteria:
+                if not sc.enabled:
+                    continue
+                rc = sc_tbl.add_row().cells
+                tbl_lbl = "技术评分表" if sc.table_type == "technical" else "总评分表"
+                score_str = (
+                    f"{sc.awarded_score:g} / {sc.max_score:g}"
+                    if sc.awarded_score is not None
+                    else f"待评 / {sc.max_score:g}"
+                )
+                _set_cn_font(rc[0].paragraphs[0].add_run(f"{tbl_lbl}\n{sc.category}"), size_pt=8.5)
+                _set_cn_font(rc[1].paragraphs[0].add_run(sc.title), size_pt=8.5, bold=True)
+                _set_cn_font(rc[2].paragraphs[0].add_run(score_str), size_pt=8.5, bold=True)
+                _set_cn_font(rc[3].paragraphs[0].add_run(sc.score_tier or sc.score_status), size_pt=8.5)
+                detail_txt = sc.rationale
+                if sc.improvement_tip:
+                    detail_txt += f"\n[提分建议] {sc.improvement_tip}"
+                _set_cn_font(rc[4].paragraphs[0].add_run(detail_txt), size_pt=8.5)
+        doc.add_paragraph()
 
     # Section 1: Executive Conclusion
     h1 = doc.add_paragraph()
@@ -97,6 +173,26 @@ def build_docx_report(proj: ProjectDetail) -> Path:
         for idx, act in enumerate(rep.priority_actions, start=1):
             ap = doc.add_paragraph()
             _set_cn_font(ap.add_run(f"{idx}. {act}"), size_pt=10.5)
+
+    # Section 3: Template Format Comparison (if Tender contains embedded Excel templates)
+    if rep.template_comparisons:
+        doc.add_paragraph()
+        htpl = doc.add_paragraph()
+        _set_cn_font(htpl.add_run("招标内嵌 Excel 模板格式一致性比对"), size_pt=13.5, bold=True)
+        tpl_tbl = doc.add_table(rows=1, cols=4)
+        tpl_tbl.style = "Table Grid"
+        for idx, text in enumerate(["招标模板附件 / Sheet", "比对结果", "投标匹配位置", "格式差异说明"]):
+            _set_cn_font(tpl_tbl.rows[0].cells[idx].paragraphs[0].add_run(text), size_pt=9.5, bold=True)
+        for tc in rep.template_comparisons:
+            rc = tpl_tbl.add_row().cells
+            st_lbl = {"consistent": "格式一致", "inconsistent": "存在差异", "missing": "未匹配"}.get(tc.status, tc.status)
+            _set_cn_font(rc[0].paragraphs[0].add_run(f"{tc.tender_filename}\n{tc.tender_sheet_name}"), size_pt=9)
+            _set_cn_font(rc[1].paragraphs[0].add_run(st_lbl), size_pt=9, bold=True)
+            _set_cn_font(
+                rc[2].paragraphs[0].add_run(f"{tc.response_page_hint} {tc.response_target_label}".strip() or "未找到"),
+                size_pt=9,
+            )
+            _set_cn_font(rc[3].paragraphs[0].add_run(tc.summary), size_pt=9)
 
     # Section 3: Deterministic Formal Redlines
     if rep.deterministic_findings:

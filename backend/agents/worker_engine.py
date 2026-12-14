@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from backend.db import append_message, get_project, upsert_checklist_item
+from backend.agents.scoring_engine import score_single_criterion
+from backend.db import append_message, get_project, save_scoring_plan, upsert_checklist_item
 from backend.llm.gateway import EVENT_BUS, LLM_GATEWAY
 from backend.llm.prompts import TEXT_WORKER_SYSTEM_PROMPT, VISION_WORKER_SYSTEM_PROMPT
 from backend.parsers.indexer import (
@@ -17,16 +18,18 @@ from backend.parsers.indexer import (
     parse_and_cache_document,
 )
 from backend.parsers.models import DeterministicFinding, DocumentAST, SectionNode
-from backend.schemas import CATEGORY_LABELS, ChecklistItem, MatchedSectionRef
+from backend.schemas import CATEGORY_LABELS, ChecklistItem, MatchedSectionRef, ScoringCriterionItem
 
 
 def _format_candidate_sections(
     sections: list[SectionNode],
     det_by_sec: dict[str, list[DeterministicFinding]],
+    response_ast: DocumentAST | None = None,
 ) -> str:
     if not sections:
         return "（未检索到直接匹配的候选章节）"
 
+    xls_by_id = {x.attachment_id: x for x in (response_ast.embedded_spreadsheets if response_ast else [])}
     blocks: list[str] = []
     for sec in sections:
         tbl_imgs: list[str] = []
@@ -53,6 +56,14 @@ def _format_candidate_sections(
         for tbl in sec.tables[:4]:
             parts.append(f"【表格 {tbl.table_id} ({tbl.row_count}行×{tbl.col_count}列)】:\n{tbl.markdown[:2600]}")
 
+        for xid in sec.embedded_spreadsheets[:3]:
+            xobj = xls_by_id.get(xid)
+            if xobj:
+                for sh in xobj.sheets[:2]:
+                    parts.append(
+                        f"【内嵌Excel附件 {xobj.filename}/{sh.sheet_name} ({sh.row_count}行×{sh.col_count}列)】:\n{sh.markdown[:2400]}"
+                    )
+
         if all_imgs:
             parts.append(f"【章节内嵌扫描件/图片编号】: {', '.join(all_imgs[:15])} (共 {len(all_imgs)} 张)")
 
@@ -75,10 +86,13 @@ async def _inspect_single_item(
     await EVENT_BUS.emit(project_id, "item_updated", item.model_dump())
 
     try:
-        # Special handling for global formal redline item: combine deterministic scan results + cover/header check
+        # Special handling for global formal redline item & Excel template format comparison item
         is_global_redline = item.category == "format_redline" and any(
             k in item.title
             for k in ("全局形式红线", "封面完整性", "封面与留空", "防串标", "一致性与防串标")
+        )
+        is_template_format_item = item.category == "format_redline" and any(
+            k in item.title.lower() for k in ("excel", "模板格式", "附件模板")
         )
 
         candidates = retriever.search(
@@ -90,7 +104,7 @@ async def _inspect_single_item(
             if response_ast.sections[0] not in candidates:
                 candidates.insert(0, response_ast.sections[0])
 
-        candidates_text = _format_candidate_sections(candidates, det_by_sec)
+        candidates_text = _format_candidate_sections(candidates, det_by_sec, response_ast)
         global_det_summary = ""
         if is_global_redline and response_ast.deterministic_findings:
             lines = [
@@ -98,6 +112,17 @@ async def _inspect_single_item(
                 for d in response_ast.deterministic_findings[:25]
             ]
             global_det_summary = "\n\n【全篇确定性红线扫描汇总】:\n" + "\n".join(lines)
+        if is_template_format_item and response_ast.template_comparisons:
+            tpl_lines = []
+            for tc in response_ast.template_comparisons:
+                diff_txt = "；".join(d.message for d in tc.diffs) if tc.diffs else "无格式差异"
+                tpl_lines.append(
+                    f"- 招标模板《{tc.tender_filename} / {tc.tender_sheet_name}》"
+                    f"(列：{'|'.join(tc.tender_headers[:8])}) => 状态: {tc.status} "
+                    f"| 匹配目标: {tc.response_target_label or '未找到'} ({tc.response_page_hint}) "
+                    f"| 比对详情: {diff_txt}"
+                )
+            global_det_summary += "\n\n【系统确定性招标 Excel 模板格式比对明细】:\n" + "\n".join(tpl_lines)
 
         user_prompt = (
             f"【检查项编号】: {item.item_id}\n"
@@ -163,9 +188,19 @@ async def _inspect_single_item(
         # Enforce hard deterministic guard: if matched section has fatal placeholder (e.g. "待补充"), cannot be "passed"
         for mref in matched_refs:
             for d in det_by_sec.get(mref.section_id, []):
-                if d.severity == "fatal" and d.rule_type in ("placeholder_text", "empty_section", "empty_table_cell"):
+                if d.severity == "fatal" and d.rule_type in (
+                    "placeholder_text",
+                    "empty_section",
+                    "empty_table_cell",
+                    "template_format_mismatch",
+                ):
                     if status_raw == "passed":
                         status_raw = "partial"
+        if is_template_format_item and response_ast.template_comparisons:
+            if any(tc.status == "missing" for tc in response_ast.template_comparisons) and status_raw == "passed":
+                status_raw = "missing"
+            elif any(tc.status == "inconsistent" for tc in response_ast.template_comparisons) and status_raw == "passed":
+                status_raw = "partial"
 
         vision_verified = False
         vision_note = ""
@@ -290,18 +325,43 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
             it.compliance_status = "unchecked"
             upsert_checklist_item(project_id, it)
 
-    already_done = len(enabled_items) - len(target_items)
-    total_enabled = len(enabled_items)
+    scoring_plan = proj.scoring_plan
+    enabled_scoring: list[ScoringCriterionItem] = (
+        [c for c in scoring_plan.criteria if c.enabled] if scoring_plan else []
+    )
+    if recheck_only:
+        target_scoring = [
+            c
+            for c in enabled_scoring
+            if c.score_status in ("pending", "failed")
+            or (c.awarded_score is not None and c.awarded_score <= 0.0)
+        ]
+    else:
+        target_scoring = enabled_scoring
+        if scoring_plan and target_scoring:
+            for c in target_scoring:
+                c.score_status = "pending"
+                c.awarded_score = None
+            save_scoring_plan(project_id, scoring_plan)
+            await EVENT_BUS.emit(project_id, "scoring_plan_updated", scoring_plan.model_dump())
+
+    total_enabled = len(enabled_items) + len(enabled_scoring)
+    already_done = (len(enabled_items) - len(target_items)) + (len(enabled_scoring) - len(target_scoring))
 
     EVENT_BUS.mark_run_started(project_id)
     await EVENT_BUS.sync_and_broadcast_telemetry(
         project_id,
         stage="inspecting",
-        stage_label=f"核查中 0/{len(target_items)}" if recheck_only else f"核查中 {already_done}/{total_enabled}",
+        stage_label=(
+            f"核查评分 0/{len(target_items) + len(target_scoring)}"
+            if recheck_only
+            else f"核查评分 {already_done}/{total_enabled}"
+        ),
         completed_items=already_done,
         total_items=total_enabled,
     )
 
+    tender_retriever = await asyncio.to_thread(SectionRetriever, tender_ast)
     retriever = await asyncio.to_thread(SectionRetriever, response_ast)
     outline_brief = await asyncio.to_thread(build_response_outline_summary, response_ast)
     det_by_sec: dict[str, list[DeterministicFinding]] = {}
@@ -310,6 +370,17 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
 
     done_counter = [already_done]
     counter_lock = asyncio.Lock()
+
+    async def _bump_progress() -> None:
+        async with counter_lock:
+            done_counter[0] += 1
+            await EVENT_BUS.sync_and_broadcast_telemetry(
+                project_id,
+                stage="inspecting",
+                stage_label=f"核查评分 {done_counter[0]}/{total_enabled}",
+                completed_items=done_counter[0],
+                total_items=total_enabled,
+            )
 
     async def _worker_wrapper(chk_item: ChecklistItem) -> None:
         await _inspect_single_item(
@@ -320,18 +391,27 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
             outline_brief=outline_brief,
             det_by_sec=det_by_sec,
         )
-        async with counter_lock:
-            done_counter[0] += 1
-            await EVENT_BUS.sync_and_broadcast_telemetry(
-                project_id,
-                stage="inspecting",
-                stage_label=f"核查中 {done_counter[0]}/{total_enabled}",
-                completed_items=done_counter[0],
-                total_items=total_enabled,
-            )
+        await _bump_progress()
+
+    async def _scoring_wrapper(crit: ScoringCriterionItem) -> None:
+        await score_single_criterion(
+            project_id=project_id,
+            criterion=crit,
+            tender_ast=tender_ast,
+            response_ast=response_ast,
+            tender_retriever=tender_retriever,
+            response_retriever=retriever,
+            response_outline=outline_brief,
+            det_by_sec=det_by_sec,
+        )
+        await _bump_progress()
 
     try:
-        await asyncio.gather(*(_worker_wrapper(it) for it in target_items))
+        tasks = [_worker_wrapper(it) for it in target_items] + [
+            _scoring_wrapper(sc) for sc in target_scoring
+        ]
+        if tasks:
+            await asyncio.gather(*tasks)
 
         # Assemble final report via Report Assembler Agent
         await assemble_final_report(project_id, response_ast)

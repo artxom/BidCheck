@@ -170,6 +170,165 @@ export interface CategoryStat {
   missing: number;
 }
 
+export interface EmbeddedSpreadsheetSheet {
+  sheet_name: string;
+  row_count: number;
+  col_count: number;
+  header_row_idx: number;
+  headers: string[];
+  rows: string[][];
+  merged_ranges?: string[];
+  markdown?: string;
+}
+
+export interface EmbeddedSpreadsheet {
+  attachment_id: string;
+  filename: string;
+  source_key?: string;
+  file_ext: string;
+  section_id?: string;
+  breadcrumb?: string;
+  page_hint?: string;
+  context_text?: string;
+  sheets: EmbeddedSpreadsheetSheet[];
+  parse_error?: string;
+}
+
+export interface TemplateFormatDiff {
+  diff_type: string;
+  severity: 'fatal' | 'warning' | 'info';
+  message: string;
+}
+
+export interface TemplateFormatComparison {
+  comparison_id: string;
+  tender_attachment_id: string;
+  tender_filename: string;
+  tender_sheet_name: string;
+  tender_section: string;
+  tender_headers: string[];
+  tender_row_count: number;
+  tender_col_count: number;
+  matched: boolean;
+  match_source: 'embedded_excel' | 'word_table' | 'none';
+  response_target_label: string;
+  response_section_id: string;
+  response_breadcrumb: string;
+  response_page_hint: string;
+  response_headers: string[];
+  response_row_count: number;
+  response_col_count: number;
+  status: 'consistent' | 'inconsistent' | 'missing';
+  similarity_score: number;
+  diffs: TemplateFormatDiff[];
+  summary: string;
+}
+
+export type ScoringSourceType = 'uploaded_excel' | 'tender_extracted' | 'industry_convention';
+export type ScoringDimType = 'technical' | 'commercial' | 'price' | 'poc' | 'other';
+
+export interface ScoringDocSummary {
+  doc_id: string;
+  filename: string;
+  file_ext: string;
+  file_size_bytes: number;
+  sheet_names: string[];
+  total_sheets: number;
+  total_rows: number;
+  metadata: Record<string, unknown>;
+}
+
+export interface OverallScoringDimension {
+  dim_id: string;
+  name: string;
+  dim_type: ScoringDimType;
+  raw_max_score: number;
+  weight: number;
+  weighted_max_score: number;
+  description: string;
+  evaluable_from_bid: boolean;
+  linked_table: 'technical' | 'overall';
+}
+
+export interface ScoringCriterionItem {
+  criterion_id: string;
+  order_index: number;
+  table_type: 'technical' | 'overall';
+  dimension_id: string;
+  dim_type: ScoringDimType;
+  category: string;
+  title: string;
+  max_score: number;
+  scoring_rules: string;
+  tender_source: string;
+  search_keywords: string[];
+  requires_vision: boolean;
+  evaluable_from_bid: boolean;
+  enabled: boolean;
+  score_status: 'pending' | 'running' | 'scored' | 'estimated' | 'not_evaluable' | 'failed';
+  awarded_score: number | null;
+  score_tier: string;
+  matched_sections: MatchedSectionRef[];
+  tender_evidence: string;
+  response_evidence: string;
+  media_ids: string[];
+  vision_verified: boolean;
+  vision_note: string;
+  rationale: string;
+  improvement_tip: string;
+  scored_by_model: string;
+  duration_ms: number;
+}
+
+export interface ScoringPlan {
+  source: ScoringSourceType;
+  source_label: string;
+  source_note: string;
+  scoring_mode: 'weighted' | 'direct_points';
+  total_max_score: number;
+  technical_max_score: number;
+  overall_dimensions: OverallScoringDimension[];
+  criteria: ScoringCriterionItem[];
+}
+
+export interface ScoringDimensionSummary {
+  dim_id: string;
+  name: string;
+  dim_type: ScoringDimType;
+  raw_scored: number;
+  raw_max_score: number;
+  weight: number;
+  weighted_score: number;
+  weighted_max_score: number;
+  score_rate_pct: number;
+  status: 'scored' | 'estimated' | 'partial' | 'not_evaluable';
+  item_count: number;
+  scored_count: number;
+  note: string;
+}
+
+export interface ScoringSummary {
+  source: ScoringSourceType;
+  source_label: string;
+  source_note: string;
+  scoring_mode: 'weighted' | 'direct_points';
+  final_score: number;
+  final_max_score: number;
+  final_rate_pct: number;
+  grade_label: string;
+  technical_score: number;
+  technical_max_score: number;
+  technical_weighted_score: number;
+  technical_weighted_max: number;
+  evaluated_score: number;
+  evaluated_max_score: number;
+  dimension_summaries: ScoringDimensionSummary[];
+  estimated_dimensions: string[];
+  top_deductions: string[];
+  total_criteria: number;
+  scored_criteria: number;
+}
+
 export interface InspectionReport {
   generated_at: string;
   project_name: string;
@@ -189,6 +348,8 @@ export interface InspectionReport {
   minor_issue_count: number;
   category_stats: CategoryStat[];
   deterministic_findings: DeterministicFinding[];
+  template_comparisons?: TemplateFormatComparison[];
+  scoring_summary?: ScoringSummary | null;
 }
 
 export interface DocumentSummary {
@@ -201,6 +362,8 @@ export interface DocumentSummary {
   total_chars: number;
   total_tables: number;
   total_images: number;
+  total_embedded_spreadsheets?: number;
+  embedded_spreadsheet_names?: string[];
   detected_lots: string[];
   metadata: Record<string, unknown>;
   deterministic_count: number;
@@ -225,6 +388,8 @@ export interface ProjectDetail {
   target_lot: string;
   tender_doc: DocumentSummary | null;
   response_doc: DocumentSummary | null;
+  scoring_doc?: ScoringDocSummary | null;
+  scoring_plan?: ScoringPlan | null;
   telemetry: TelemetrySnapshot;
   checklist: ChecklistItem[];
   report: InspectionReport | null;
@@ -240,6 +405,7 @@ export interface ProjectListItem {
   target_lot: string;
   has_tender: boolean;
   has_response: boolean;
+  has_scoring?: boolean;
   progress_pct: number;
   total_tokens: number;
 }
@@ -247,7 +413,7 @@ export interface ProjectListItem {
 export interface WorkspaceSample {
   filename: string;
   size_mb: number;
-  guessed_role: 'tender' | 'response';
+  guessed_role: 'tender' | 'response' | 'scoring';
 }
 
 export interface SectionDetail {
@@ -265,6 +431,7 @@ export interface SectionDetail {
     rows: string[][];
     media_ids: string[];
   }[];
+  embedded_spreadsheets?: EmbeddedSpreadsheet[];
   media_ids: string[];
   deterministic_findings: DeterministicFinding[];
 }

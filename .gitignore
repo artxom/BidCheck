@@ -3,6 +3,8 @@
 *.doc
 *.pdf
 *.xlsx
+*.xlsm
+*.xls
 *检查报告.html
 *核查报告.html
 ~$*

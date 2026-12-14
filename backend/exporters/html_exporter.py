@@ -65,7 +65,7 @@ def _read_frontend_bundle(dist_dir: Path) -> tuple[str, str]:
 def _sanitize_project_dict(proj: ProjectDetail) -> dict[str, Any]:
     """Serialize ProjectDetail while stripping local filesystem paths."""
     data = proj.model_dump()
-    for doc_key in ("tender_doc", "response_doc"):
+    for doc_key in ("tender_doc", "response_doc", "scoring_doc"):
         doc_obj = data.get(doc_key)
         if isinstance(doc_obj, dict) and isinstance(doc_obj.get("metadata"), dict):
             doc_obj["metadata"].pop("source_path", None)
@@ -290,6 +290,7 @@ def build_html_report(
         det_by_sec: dict[str, list[dict[str, Any]]] = {}
         for d in response_ast.deterministic_findings:
             det_by_sec.setdefault(d.section_id, []).append(d.model_dump())
+        xls_by_id = {x.attachment_id: x.model_dump() for x in response_ast.embedded_spreadsheets}
 
         for sec in response_ast.sections:
             all_imgs = list(
@@ -324,6 +325,9 @@ def build_html_report(
                         "media_ids": t.media_ids,
                     }
                     for t in sec.tables
+                ],
+                "embedded_spreadsheets": [
+                    xls_by_id[xid] for xid in sec.embedded_spreadsheets if xid in xls_by_id
                 ],
                 "media_ids": all_imgs,
                 "deterministic_findings": det_by_sec.get(sec.section_id, []),

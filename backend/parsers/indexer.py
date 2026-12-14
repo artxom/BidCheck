@@ -19,6 +19,7 @@ from backend.parsers.models import (
     SectionNode,
 )
 from backend.parsers.pdf_parser import extract_pdf_media_jpeg, parse_pdf
+from backend.parsers.template_comparator import compare_embedded_excel_formats
 
 PLACEHOLDER_PATTERNS = re.compile(
     r"(待补充|待填写|待提供|待完善|待确认|待更新|待粘贴|【待[^】]{0,8}】|\(待[^)]{0,8}\)|（待[^）]{0,8}）|TODO|TBD|XXXX+)",
@@ -286,13 +287,14 @@ def run_deterministic_scanners(
                     f"示例空行上下文：{tbl.empty_cells[0].row_context}",
                 )
 
-        # 3d. Empty leaf section check (no text, no tables, no images, and no child sections)
+        # 3d. Empty leaf section check (no text, no tables, no images, no embedded Excel, and no child sections)
         all_tbl_imgs = sum(len(t.media_ids) for t in sec.tables)
         if (
             sec.level >= 1
             and sec.section_id not in parent_ids
             and len(sec.paragraphs) == 0
             and len(sec.tables) == 0
+            and len(sec.embedded_spreadsheets) == 0
             and len(sec.media_ids) == 0
             and all_tbl_imgs == 0
         ):
@@ -342,6 +344,14 @@ def run_deterministic_scanners(
                 cover_joined[:180],
             )
 
+    # 4. Compare Tender embedded Excel templates against Response tables/embedded Excels
+    if tender_ast is not None and tender_ast.embedded_spreadsheets:
+        tpl_comparisons, tpl_findings = compare_embedded_excel_formats(tender_ast, response_ast)
+        response_ast.template_comparisons = tpl_comparisons
+        findings.extend(tpl_findings)
+    elif tender_ast is not None:
+        response_ast.template_comparisons = []
+
     response_ast.deterministic_findings = findings
     return findings
 
@@ -383,9 +393,22 @@ class SectionRetriever:
         self.df: Counter[str] = Counter()
         self.N = max(1, len(ast.sections))
 
+        xls_by_id = {x.attachment_id: x for x in ast.embedded_spreadsheets}
         for s in ast.sections:
             t_toks = _tokenize_cn(s.breadcrumb + " " + s.title)
-            body_sample = "\n".join(s.paragraphs[:60]) + "\n" + "\n".join(t.markdown[:1200] for t in s.tables[:5])
+            xls_samples: list[str] = []
+            for xid in s.embedded_spreadsheets:
+                xobj = xls_by_id.get(xid)
+                if xobj:
+                    xls_samples.append(f"{xobj.filename} {xobj.context_text}")
+                    for sh in xobj.sheets[:4]:
+                        xls_samples.append(f"{sh.sheet_name} {' '.join(sh.headers)} {sh.markdown[:800]}")
+            body_sample = (
+                "\n".join(s.paragraphs[:60])
+                + "\n"
+                + "\n".join(t.markdown[:1200] for t in s.tables[:5])
+                + ("\n" + "\n".join(xls_samples) if xls_samples else "")
+            )
             b_toks = _tokenize_cn(body_sample)
             self.title_tf[s.section_id] = Counter(t_toks)
             self.body_tf[s.section_id] = Counter(b_toks)
@@ -464,6 +487,7 @@ def build_tender_digest(tender_ast: DocumentAST, target_lot: str | None = None) 
                 other_lot_prefixes.add(f"{m.group(1).upper()}标段")
                 other_lot_prefixes.add(f"标段{m.group(1).upper()}")
 
+    xls_by_id = {x.attachment_id: x for x in tender_ast.embedded_spreadsheets}
     chunks: list[str] = []
     for sec in tender_ast.sections:
         # Skip non-target lot sections (e.g. skip A标段/B标段/D标段 when bidding C标段!)
@@ -479,6 +503,13 @@ def build_tender_digest(tender_ast: DocumentAST, target_lot: str | None = None) 
             sec_lines.append(p_joined[:8500])
         for tbl in sec.tables:
             sec_lines.append(f"\n[表格 {tbl.table_id} ({tbl.row_count}行×{tbl.col_count}列)]:\n{tbl.markdown[:8500]}")
+        for xid in sec.embedded_spreadsheets:
+            xobj = xls_by_id.get(xid)
+            if xobj:
+                for sh in xobj.sheets[:4]:
+                    sec_lines.append(
+                        f"\n[内嵌Excel附件 {xobj.filename} / {sh.sheet_name} ({sh.row_count}行×{sh.col_count}列)]:\n{sh.markdown[:4500]}"
+                    )
         chunks.append("\n".join(sec_lines))
 
     full_text = "\n".join(chunks)
@@ -498,6 +529,8 @@ def build_response_outline_summary(response_ast: DocumentAST, compact: bool = Tr
             parts.append(f"{sec.char_count}字")
         if sec.tables:
             parts.append(f"{len(sec.tables)}表")
+        if sec.embedded_spreadsheets:
+            parts.append(f"{len(sec.embedded_spreadsheets)}附件表")
         if img_total:
             parts.append(f"{img_total}图")
         return (" / ".join(parts) if parts else "空"), img_total

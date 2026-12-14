@@ -1,12 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { Loader2, Image as ImageIcon, X, FileSearch } from 'lucide-react';
+import { Loader2, Image as ImageIcon, X, FileSearch, FileSpreadsheet, Award } from 'lucide-react';
 import { api } from '../api';
 import { getSnapshotSection, isOfflineSnapshotMode } from '../snapshot';
-import type { ChecklistItem, OutlineSectionLite, SectionDetail } from '../types';
+import type {
+  ChecklistItem,
+  OutlineSectionLite,
+  ScoringCriterionItem,
+  SectionDetail,
+} from '../types';
 
 interface EvidenceViewProps {
   projectId: string;
   selectedItem: ChecklistItem | null;
+  selectedCriterion?: ScoringCriterionItem | null;
   selectedSectionId: string | null;
   outline: OutlineSectionLite[];
   onSelectSectionId: (secId: string) => void;
@@ -15,6 +21,7 @@ interface EvidenceViewProps {
 export const EvidenceView: React.FC<EvidenceViewProps> = ({
   projectId,
   selectedItem,
+  selectedCriterion = null,
   selectedSectionId,
   outline,
   onSelectSectionId,
@@ -38,6 +45,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
     const targetId =
       selectedSectionId ||
       selectedItem?.matched_sections[0]?.section_id ||
+      selectedCriterion?.matched_sections[0]?.section_id ||
       outline[0]?.section_id ||
       null;
     if (!targetId) {
@@ -68,9 +76,9 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [projectId, selectedSectionId, selectedItem, outline]);
+  }, [projectId, selectedSectionId, selectedItem, selectedCriterion, outline]);
 
-  if (!selectedItem && outline.length === 0) {
+  if (!selectedItem && !selectedCriterion && outline.length === 0) {
     return (
       <div className="h-full flex items-center justify-center text-[12px] text-[#8E8E93]">
         选择条目或章节预览原文
@@ -117,6 +125,63 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
           {selectedItem.matched_sections.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               {selectedItem.matched_sections.map((ms) => (
+                <button
+                  key={ms.section_id}
+                  onClick={() => onSelectSectionId(ms.section_id)}
+                  className={`px-2 py-0.5 rounded-[5px] text-[11px] transition-colors ${
+                    section?.section_id === ms.section_id
+                      ? 'macos-btn-primary'
+                      : 'macos-well text-[#515154] dark:text-[#AEAEB2] hover:bg-black/[0.07] dark:hover:bg-white/[0.1]'
+                  }`}
+                >
+                  {ms.page_label} · {ms.breadcrumb.split(' > ').pop()}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Scoring Criterion Summary Card */}
+      {selectedCriterion && !selectedItem && (
+        <div className="rounded-[10px] macos-card p-3 space-y-1.5 selectable-text">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Award className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF] shrink-0" />
+              <span className="text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                {selectedCriterion.criterion_id} · {selectedCriterion.title}
+              </span>
+            </div>
+            <span className="text-[11.5px] font-bold text-[#007AFF] dark:text-[#409CFF] macos-well px-2 py-0.5 rounded-[5px] shrink-0 tabular-nums">
+              {selectedCriterion.awarded_score !== null
+                ? `${selectedCriterion.awarded_score} / ${selectedCriterion.max_score}分`
+                : `满分 ${selectedCriterion.max_score}分`}
+            </span>
+          </div>
+          {selectedCriterion.scoring_rules && (
+            <div className="text-[11.5px] text-[#6E6E73] dark:text-[#98989D] leading-relaxed">
+              {selectedCriterion.scoring_rules}
+            </div>
+          )}
+          {selectedCriterion.tender_evidence && (
+            <div className="text-[11px] text-[#515154] dark:text-[#AEAEB2] pt-1 border-t border-black/[0.05] dark:border-white/[0.06]">
+              <strong className="font-semibold">招标要求：</strong>
+              {selectedCriterion.tender_evidence}
+            </div>
+          )}
+          {selectedCriterion.rationale && (
+            <div className="text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] pt-1">
+              {selectedCriterion.rationale}
+            </div>
+          )}
+          {selectedCriterion.improvement_tip && (
+            <div className="text-[11.5px] text-[#B45309] dark:text-[#FFB340] bg-[#FF9500]/[0.08] dark:bg-[#FF9F0A]/[0.12] border border-[#FF9500]/15 dark:border-[#FF9F0A]/20 px-2.5 py-1.5 rounded-[6px]">
+              {selectedCriterion.improvement_tip}
+            </div>
+          )}
+          {selectedCriterion.matched_sections.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              {selectedCriterion.matched_sections.map((ms) => (
                 <button
                   key={ms.section_id}
                   onClick={() => onSelectSectionId(ms.section_id)}
@@ -250,6 +315,77 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
             );
           })}
 
+          {/* Embedded Excel Spreadsheets */}
+          {(section.embedded_spreadsheets ?? []).map((xls) =>
+            xls.sheets.map((sh, sIdx) => {
+              const key = `${xls.attachment_id}_${sIdx}`;
+              const isExpanded = Boolean(expandedTables[key]);
+              const hasMoreRows = sh.rows.length > 35;
+              const visibleRows = isExpanded ? sh.rows : sh.rows.slice(0, 35);
+              return (
+                <div
+                  key={key}
+                  className="overflow-x-auto border border-[#007AFF]/20 dark:border-[#0A84FF]/25 rounded-[7px]"
+                >
+                  <div className="px-2.5 py-1.5 bg-[#007AFF]/[0.05] dark:bg-[#0A84FF]/[0.1] border-b border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-2 text-[11px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    <span className="flex items-center gap-1.5 truncate">
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF] shrink-0" />
+                      <span className="truncate">
+                        内嵌 Excel：{xls.filename} · {sh.sheet_name}
+                      </span>
+                    </span>
+                    <span className="text-[10px] text-[#8E8E93] tabular-nums shrink-0">
+                      {sh.row_count}行×{sh.col_count}列
+                    </span>
+                  </div>
+                  <table className="w-full text-[11.5px] border-collapse">
+                    <tbody>
+                      {visibleRows.map((row, rIdx) => (
+                        <tr
+                          key={rIdx}
+                          className={
+                            rIdx === sh.header_row_idx
+                              ? 'bg-black/[0.035] dark:bg-white/[0.055] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]'
+                              : 'border-t border-black/[0.06] dark:border-white/[0.07] text-[#2C2C2E] dark:text-[#D1D1D6]'
+                          }
+                        >
+                          {row.map((cell, cIdx) => (
+                            <td
+                              key={cIdx}
+                              className="px-2 py-1.5 border-r last:border-r-0 border-black/[0.05] dark:border-white/[0.06] align-top"
+                            >
+                              {cell || (
+                                <span className="text-[#FF3B30]/70 dark:text-[#FF6961]/80 italic">
+                                  空
+                                </span>
+                              )}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {hasMoreRows && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedTables((prev) => ({
+                          ...prev,
+                          [key]: !isExpanded,
+                        }))
+                      }
+                      className="w-full py-1.5 px-2.5 text-[11px] font-medium text-[#007AFF] dark:text-[#409CFF] bg-black/[0.025] dark:bg-white/[0.03] hover:bg-black/[0.045] dark:hover:bg-white/[0.06] border-t border-black/[0.06] dark:border-white/[0.07] text-center transition-colors"
+                    >
+                      {isExpanded
+                        ? '收起表格'
+                        : `展开其余 ${sh.rows.length - 35} 行（共 ${sh.rows.length} 行）`}
+                    </button>
+                  )}
+                </div>
+              );
+            }),
+          )}
+
           {/* Embedded Scanned Images Gallery */}
           {section.media_ids.length > 0 && (
             <div className="space-y-2 pt-1">
@@ -283,6 +419,7 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
 
           {section.paragraphs.length === 0 &&
             section.tables.length === 0 &&
+            (section.embedded_spreadsheets?.length ?? 0) === 0 &&
             section.media_ids.length === 0 && (
               <div className="py-6 text-center text-[12px] text-[#8E8E93]">无直接正文</div>
             )}

@@ -21,6 +21,8 @@ import type {
   ProjectListItem,
   ProviderPreset,
   RoleDefinition,
+  ScoringCriterionItem,
+  ScoringPlan,
   SetupStatus,
   TelemetrySnapshot,
   WorkspaceSample,
@@ -58,13 +60,14 @@ export const App: React.FC = () => {
     snapshot?.project.report ? 'report' : 'live',
   );
   const [selectedItem, setSelectedItem] = useState<ChecklistItem | null>(null);
+  const [selectedCriterion, setSelectedCriterion] = useState<ScoringCriterionItem | null>(null);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const [outline, setOutline] = useState<OutlineSectionLite[]>(() => snapshot?.outline ?? []);
   const [detFindings, setDetFindings] = useState<DeterministicFinding[]>(
     () => snapshot?.deterministic_findings ?? [],
   );
 
-  const [uploadingRole, setUploadingRole] = useState<'tender' | 'response' | null>(null);
+  const [uploadingRole, setUploadingRole] = useState<'tender' | 'response' | 'scoring' | null>(null);
   const [uploadPct, setUploadPct] = useState(0);
   const [sendingChat, setSendingChat] = useState(false);
   const [exportingHtml, setExportingHtml] = useState(false);
@@ -98,6 +101,7 @@ export const App: React.FC = () => {
       const res = await api.getProject(projId);
       setActiveProject(res.project);
       setSelectedItem(null);
+      setSelectedCriterion(null);
       setSelectedSectionId(null);
       setInspectorTab(res.project.report ? 'report' : 'live');
       if (res.project.response_doc) {
@@ -253,6 +257,18 @@ export const App: React.FC = () => {
       });
     });
 
+    es.addEventListener('scoring_plan_updated', (ev) => {
+      const nextPlan: ScoringPlan = JSON.parse((ev as MessageEvent).data);
+      setActiveProject((prev) =>
+        prev && prev.id === projId ? { ...prev, scoring_plan: nextPlan } : prev,
+      );
+      setSelectedCriterion((prev) =>
+        prev
+          ? nextPlan.criteria.find((c) => c.criterion_id === prev.criterion_id) ?? prev
+          : prev,
+      );
+    });
+
     es.addEventListener('report_ready', (ev) => {
       const rep: InspectionReport = JSON.parse((ev as MessageEvent).data);
       setActiveProject((prev) =>
@@ -279,6 +295,7 @@ export const App: React.FC = () => {
     setOutline([]);
     setDetFindings([]);
     setSelectedItem(null);
+    setSelectedCriterion(null);
     setInspectorTab('live');
   };
 
@@ -313,7 +330,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleMountSample = async (role: 'tender' | 'response', filename: string) => {
+  const handleMountSample = async (role: 'tender' | 'response' | 'scoring', filename: string) => {
     if (!activeProject) return;
     setUploadingRole(role);
     setUploadPct(60);
@@ -327,6 +344,33 @@ export const App: React.FC = () => {
     } finally {
       setUploadingRole(null);
       setUploadPct(0);
+    }
+  };
+
+  const handleUploadScoringFile = async (file: File) => {
+    if (!activeProject) return;
+    setUploadingRole('scoring');
+    setUploadPct(0);
+    try {
+      const res = await api.uploadScoringTable(activeProject.id, file, setUploadPct);
+      setActiveProject(res.project);
+      await refreshProjectList();
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '评分表导入失败');
+    } finally {
+      setUploadingRole(null);
+      setUploadPct(0);
+    }
+  };
+
+  const handleDeleteScoringFile = async () => {
+    if (!activeProject) return;
+    try {
+      const res = await api.deleteScoringTable(activeProject.id);
+      setActiveProject(res.project);
+      await refreshProjectList();
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '移除评分表失败');
     }
   };
 
@@ -404,8 +448,16 @@ export const App: React.FC = () => {
   };
 
   const handleInspectEvidence = (item: ChecklistItem | null, sectionId?: string) => {
+    setSelectedCriterion(null);
     setSelectedItem(item);
     setSelectedSectionId(sectionId || item?.matched_sections[0]?.section_id || null);
+    setInspectorTab('evidence');
+  };
+
+  const handleInspectCriterion = (criterion: ScoringCriterionItem, sectionId?: string) => {
+    setSelectedItem(null);
+    setSelectedCriterion(criterion);
+    setSelectedSectionId(sectionId || criterion.matched_sections[0]?.section_id || null);
     setInspectorTab('evidence');
   };
 
@@ -548,6 +600,8 @@ export const App: React.FC = () => {
                   uploadPct={0}
                   sendingChat={false}
                   onUploadFile={() => {}}
+                  onUploadScoringFile={() => {}}
+                  onDeleteScoringFile={() => {}}
                   onMountSample={() => {}}
                   onSendMessage={() => {}}
                   onTriggerPlan={() => {}}
@@ -571,14 +625,17 @@ export const App: React.FC = () => {
                 activeTab={inspectorTab}
                 onChangeTab={setInspectorTab}
                 checklist={activeProject.checklist}
+                scoringPlan={activeProject.scoring_plan ?? null}
                 report={activeProject.report}
                 deterministicFindings={detFindings}
                 outline={outline}
                 isRunning={false}
                 selectedItem={selectedItem}
+                selectedCriterion={selectedCriterion}
                 selectedSectionId={selectedSectionId}
                 onToggleItem={() => {}}
                 onInspectEvidence={handleInspectEvidence}
+                onInspectCriterion={handleInspectCriterion}
                 onSelectSectionId={setSelectedSectionId}
                 readOnly
                 fullWidth
@@ -594,6 +651,8 @@ export const App: React.FC = () => {
                 uploadPct={uploadPct}
                 sendingChat={sendingChat}
                 onUploadFile={handleUploadFile}
+                onUploadScoringFile={handleUploadScoringFile}
+                onDeleteScoringFile={handleDeleteScoringFile}
                 onMountSample={handleMountSample}
                 onSendMessage={handleSendMessage}
                 onTriggerPlan={handleTriggerPlan}
@@ -609,14 +668,17 @@ export const App: React.FC = () => {
                 activeTab={inspectorTab}
                 onChangeTab={setInspectorTab}
                 checklist={activeProject.checklist}
+                scoringPlan={activeProject.scoring_plan ?? null}
                 report={activeProject.report}
                 deterministicFindings={detFindings}
                 outline={outline}
                 isRunning={Boolean(isRunning)}
                 selectedItem={selectedItem}
+                selectedCriterion={selectedCriterion}
                 selectedSectionId={selectedSectionId}
                 onToggleItem={handleToggleItem}
                 onInspectEvidence={handleInspectEvidence}
+                onInspectCriterion={handleInspectCriterion}
                 onSelectSectionId={setSelectedSectionId}
               />
             </>

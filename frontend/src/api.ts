@@ -85,11 +85,47 @@ export const api = {
       xhr.send(fd);
     }),
 
-  mountLocalSample: (projectId: string, docRole: 'tender' | 'response', filename: string) =>
+  mountLocalSample: (projectId: string, docRole: 'tender' | 'response' | 'scoring', filename: string) =>
     requestJson<{ project: ProjectDetail }>(`/api/projects/${projectId}/documents/mount-local`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ doc_role: docRole, filename }),
+    }),
+
+  uploadScoringTable: (
+    projectId: string,
+    file: File,
+    onProgress?: (pct: number) => void,
+  ): Promise<{ project: ProjectDetail }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/projects/${projectId}/scoring-table/upload`);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(JSON.parse(xhr.responseText));
+        } else {
+          try {
+            const err = JSON.parse(xhr.responseText);
+            reject(new Error(err.detail || `上传评分表失败 (${xhr.status})`));
+          } catch {
+            reject(new Error(`上传评分表失败 (${xhr.status})`));
+          }
+        }
+      };
+      xhr.onerror = () => reject(new Error('网络异常，评分表上传中断'));
+      const fd = new FormData();
+      fd.append('file', file);
+      xhr.send(fd);
+    }),
+
+  deleteScoringTable: (projectId: string) =>
+    requestJson<{ project: ProjectDetail }>(`/api/projects/${projectId}/scoring-table`, {
+      method: 'DELETE',
     }),
 
   sendChat: (projectId: string, message: string) =>

@@ -6,24 +6,27 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from backend.agents.scoring_engine import build_scoring_plan
 from backend.agents.worker_engine import execute_inspection_workflow
 from backend.db import (
     append_message,
     get_project,
     get_settings,
     save_checklist,
+    save_scoring_plan,
     update_project_fields,
 )
 from backend.llm.gateway import EVENT_BUS, LLM_GATEWAY
 from backend.llm.prompts import MASTER_CHAT_SYSTEM_PROMPT, MASTER_PLANNER_SYSTEM_PROMPT
+from backend.parsers.excel_parser import parse_excel_file
 from backend.parsers.indexer import (
     SectionRetriever,
     build_response_outline_summary,
     build_tender_digest,
     parse_and_cache_document,
 )
-from backend.parsers.models import DocumentAST
-from backend.schemas import CATEGORY_LABELS, ChatMessage, ChecklistItem, ProjectDetail
+from backend.parsers.models import DocumentAST, EmbeddedSpreadsheet
+from backend.schemas import CATEGORY_LABELS, ChatMessage, ChecklistItem, ProjectDetail, ScoringPlan
 
 _RUNNING_TASKS: dict[str, asyncio.Task[Any]] = {}
 
@@ -101,13 +104,27 @@ def _load_response_ast_if_cached(proj: ProjectDetail | None) -> DocumentAST | No
         return None
 
 
+def _load_uploaded_scoring_excel(proj: ProjectDetail | None) -> EmbeddedSpreadsheet | None:
+    if not proj or not proj.scoring_doc:
+        return None
+    src = str(proj.scoring_doc.metadata.get("source_path", ""))
+    if not src or not Path(src).exists():
+        return None
+    try:
+        return parse_excel_file(src, attachment_id=proj.scoring_doc.doc_id)
+    except Exception:
+        return None
+
+
 def _estimate_plan_metrics(
     items: list[ChecklistItem],
     response_ast: DocumentAST | None = None,
+    scoring_plan: ScoringPlan | None = None,
 ) -> tuple[int, float, int]:
     """Estimate pre-run tokens, CNY cost, and ETA from actual retrieved sections and role pricing."""
     settings = get_settings()
     enabled = [it for it in items if it.enabled]
+    scoring_enabled = [c for c in (scoring_plan.criteria if scoring_plan else []) if c.enabled]
 
     text_route = settings.routes.get("text_worker")
     vision_route = settings.routes.get("vision_worker")
@@ -156,8 +173,18 @@ def _estimate_plan_metrics(
                 vision_out_tokens += 160
                 vision_calls += 1
 
-    report_in_tokens = len(enabled) * 140 + 1200 if enabled else 0
-    report_out_tokens = 700 if enabled else 0
+    # Add scoring workers' token & latency footprint
+    for sc in scoring_enabled:
+        text_in_tokens += 5200
+        text_out_tokens += 360
+        if sc.requires_vision and vision_enabled:
+            vision_in_tokens += 2 * 780 + 350
+            vision_out_tokens += 150
+            vision_calls += 1
+
+    total_work = len(enabled) + len(scoring_enabled)
+    report_in_tokens = total_work * 140 + 1400 if total_work else 0
+    report_out_tokens = 800 if total_work else 0
 
     t_in_p = text_route.input_price_per_m if text_route else 0.8
     t_out_p = text_route.output_price_per_m if text_route else 2.0
@@ -183,7 +210,7 @@ def _estimate_plan_metrics(
         + report_in_tokens
         + report_out_tokens
     )
-    est_sec = int((len(enabled) * 4.8) / text_conc + (vision_calls * 5.0) / vision_conc + 7)
+    est_sec = int((total_work * 4.8) / text_conc + (vision_calls * 5.0) / vision_conc + 7)
     return est_tokens, round(est_cost, 3), max(8, est_sec)
 
 
@@ -222,12 +249,30 @@ async def emit_document_precheck(
     lots_str = ", ".join(tender_ast.detected_lots) if tender_ast.detected_lots else "单标段"
     has_key = LLM_GATEWAY.has_configured_key("master")
 
+    xls_note = (
+        f" · 内嵌 Excel `{tender_ast.total_embedded_spreadsheets}` 份"
+        if tender_ast.total_embedded_spreadsheets > 0
+        else ""
+    )
+    tpl_comps = response_ast.template_comparisons
+    tpl_bad = sum(1 for c in tpl_comps if c.status != "consistent")
+    scoring_line = (
+        f"- 评分表：已上传独立表 `{proj.scoring_doc.filename}`（`{proj.scoring_doc.total_sheets}` 工作表）"
+        if (proj and proj.scoring_doc)
+        else "- 评分表：未单独上传（规划时自动从招标文件提取或按行业惯例构建）"
+    )
+
     lines = [
         "**文档预检完成**",
-        f"- 招标：`{tender_ast.total_pages}` 页 · `{len(tender_ast.sections)}` 节（{lots_str}）",
+        f"- 招标：`{tender_ast.total_pages}` 页 · `{len(tender_ast.sections)}` 节（{lots_str}）{xls_note}",
         f"- 响应：`{response_ast.total_pages}` 页 · `{response_ast.total_images}` 图 · {lot_info} · 形式预警 `{det_cnt}` 处",
-        f"- 规划输入预估：`~{max(1, round(est_plan_input_tokens / 1000))}k` Tokens（未调用大模型）",
+        scoring_line,
     ]
+    if tpl_comps:
+        lines.append(
+            f"- 模板比对：已提取 `{len(tpl_comps)}` 张 Excel 模板表（一致 `{len(tpl_comps) - tpl_bad}` · 差异/缺失 `{tpl_bad}`）"
+        )
+    lines.append(f"- 规划输入预估：`~{max(1, round(est_plan_input_tokens / 1000))}k` Tokens（未调用大模型）")
     if not has_key:
         lines.append("\n请先配置 API Key（`⌘,`）。")
 
@@ -241,6 +286,9 @@ async def emit_document_precheck(
             "target_lot": detected_lot,
             "est_plan_input_tokens": est_plan_input_tokens,
             "deterministic_count": det_cnt,
+            "embedded_excel_count": tender_ast.total_embedded_spreadsheets,
+            "template_mismatch_count": tpl_bad,
+            "has_scoring_doc": bool(proj and proj.scoring_doc),
         },
     )
     await EVENT_BUS.emit(project_id, "chat_message", msg.model_dump())
@@ -373,14 +421,52 @@ async def generate_inspection_plan(
                 )
             )
 
+        # Ensure a dedicated Excel Template Format Consistency item when Tender embeds Excel attachments
+        if response_ast.template_comparisons and not any(
+            "excel" in it.title.lower() or "模板格式" in it.title for it in checklist
+        ):
+            tpl_names = "、".join(
+                dict.fromkeys(
+                    f"{tc.tender_filename}/{tc.tender_sheet_name}"
+                    for tc in response_ast.template_comparisons[:5]
+                )
+            )
+            next_idx = len(checklist) + 1
+            checklist.append(
+                ChecklistItem(
+                    item_id=f"CHK-{next_idx:03d}",
+                    order_index=next_idx - 1,
+                    category="format_redline",
+                    title="招标内嵌 Excel 模板格式一致性核查",
+                    requirement_text=f"核查投标文件对应表格/内嵌附件是否与招标文件内嵌 Excel 模板（{tpl_names}）保持列数、表头字段、列顺序与固定行项一致，且无空白漏填或待补充占位符。",
+                    tender_source="招标文件内嵌 Excel 模板附件",
+                    risk_level="fatal",
+                    requires_vision=False,
+                    search_keywords=["报价表", "模板", "分项报价", "偏离表", "明细表"],
+                    enabled=True,
+                )
+            )
+
+        # Build Dual Scoring Plan (Uploaded Excel -> Tender Extraction -> Industry Convention)
+        uploaded_scoring_xls = await asyncio.to_thread(_load_uploaded_scoring_excel, proj)
+        scoring_plan = await build_scoring_plan(
+            project_id=project_id,
+            tender_ast=tender_ast,
+            response_ast=response_ast,
+            target_lot=final_lot or None,
+            uploaded_scoring_xls=uploaded_scoring_xls,
+        )
+
         save_checklist(project_id, checklist)
+        save_scoring_plan(project_id, scoring_plan)
         est_tokens, est_cost, est_sec = await asyncio.to_thread(
-            _estimate_plan_metrics, checklist, response_ast
+            _estimate_plan_metrics, checklist, response_ast, scoring_plan
         )
         proj_title = tender_ast.metadata.get("project_name") or proj.name
         if final_lot and f"{final_lot}标" not in proj_title:
             proj_title = f"{proj_title}（{final_lot}标段）"
 
+        total_planned_tasks = len(checklist) + len(scoring_plan.criteria)
         update_project_fields(
             project_id,
             name=proj_title[:60],
@@ -392,25 +478,37 @@ async def generate_inspection_plan(
             stage="awaiting_confirm",
             stage_label="待确认",
             completed_items=0,
-            total_items=len(checklist),
+            total_items=total_planned_tasks,
             estimated_plan_tokens=est_tokens,
             estimated_plan_cost=est_cost,
             estimated_plan_seconds=est_sec,
         )
         await EVENT_BUS.emit(project_id, "checklist_replaced", {"items": [it.model_dump() for it in checklist]})
+        await EVENT_BUS.emit(project_id, "scoring_plan_updated", scoring_plan.model_dump())
 
         vision_cnt = sum(1 for it in checklist if it.requires_vision)
         fatal_cnt = sum(1 for it in checklist if it.risk_level == "fatal")
+        tech_cnt = sum(1 for c in scoring_plan.criteria if c.table_type == "technical")
         intro = str(plan_json.get("plan_intro") or "").strip()
         if not intro:
-            intro = f"已锁定 **{final_lot + '标段' if final_lot else '全部要求'}**，共提取 **{len(checklist)} 项**核查条款。"
+            intro = f"已锁定 **{final_lot + '标段' if final_lot else '全部要求'}**，共提取 **{len(checklist)} 项**核查条款与 **{len(scoring_plan.criteria)} 项**评分指标。"
 
-        msg_md = (
-            f"{intro}\n\n"
-            f"- **清单**：`{len(checklist)}` 项（红线 `{fatal_cnt}` · 验图 `{vision_cnt}`）\n"
-            f"- **形式预警**：`{len(response_ast.deterministic_findings)}` 处\n"
+        plan_lines = [
+            intro,
+            "",
+            f"- **核查清单**：`{len(checklist)}` 项（红线 `{fatal_cnt}` · 验图 `{vision_cnt}`）",
+            f"- **评分体系**：`{scoring_plan.source_label}`（总评分 `{len(scoring_plan.overall_dimensions)}` 维 · 技术评分表 `{tech_cnt}` 项 · 共 `{len(scoring_plan.criteria)}` 项）",
+            f"- **形式预警**：`{len(response_ast.deterministic_findings)}` 处",
+        ]
+        if response_ast.template_comparisons:
+            tpl_bad = sum(1 for tc in response_ast.template_comparisons if tc.status != "consistent")
+            plan_lines.append(
+                f"- **Excel 模板比对**：共 `{len(response_ast.template_comparisons)}` 张（差异/缺失 `{tpl_bad}`）"
+            )
+        plan_lines.append(
             f"- **预估**：`~{max(1, round(est_tokens / 1000))}k` Tokens · `~¥{est_cost:.2f}` · `~{est_sec}s`"
         )
+        msg_md = "\n".join(plan_lines)
         msg = append_message(
             project_id,
             role="assistant",
@@ -421,6 +519,8 @@ async def generate_inspection_plan(
                 "total_items": len(checklist),
                 "fatal_items": fatal_cnt,
                 "vision_items": vision_cnt,
+                "scoring_source": scoring_plan.source,
+                "scoring_criteria_count": len(scoring_plan.criteria),
                 "estimated_tokens": est_tokens,
                 "estimated_cost": est_cost,
                 "estimated_seconds": est_sec,
@@ -505,11 +605,26 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
     )
     rep_summary = ""
     if proj.report:
+        score_brief = ""
+        if proj.report.scoring_summary:
+            ss = proj.report.scoring_summary
+            score_brief = (
+                f"模拟最终评分：{ss.final_score:g}/{ss.final_max_score:g}（{ss.grade_label} · 来源：{ss.source_label}），"
+                f"技术标 {ss.technical_score:g}/{ss.technical_max_score:g}。\n"
+            )
         rep_summary = (
             f"\n【最新检查报告结论】: {proj.report.verdict_label} (就绪度 {proj.report.readiness_score}/100)\n"
+            f"{score_brief}"
             f"已响应 {proj.report.passed_count} / 待补充 {proj.report.partial_count} / 未响应 {proj.report.missing_count}\n"
             f"摘要：{proj.report.executive_summary}\n"
         )
+    scoring_ctx = ""
+    if proj.scoring_plan:
+        dims_str = " / ".join(
+            f"{d.name}({d.weighted_max_score:g}分, 权重{int(round(d.weight*100))}%)"
+            for d in proj.scoring_plan.overall_dimensions
+        )
+        scoring_ctx = f"【评分体系 ({proj.scoring_plan.source_label})】: {dims_str}\n"
     recent_history = "\n".join(
         f"{'用户' if m.role == 'user' else 'Master'}: {m.content[:300]}"
         for m in proj.messages[-6:]
@@ -519,6 +634,8 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
         f"【项目状态】: stage={proj.stage}, 目标标段={proj.target_lot or '未指定'}\n"
         f"【已挂载招标文件】: {proj.tender_doc.filename if proj.tender_doc else '未挂载'}\n"
         f"【已挂载响应文件】: {proj.response_doc.filename if proj.response_doc else '未挂载'}\n"
+        f"【已上传独立评分表】: {proj.scoring_doc.filename if proj.scoring_doc else '未上传（自动提取/行业惯例）'}\n"
+        f"{scoring_ctx}"
         f"{rep_summary}\n"
         f"【当前检查清单 ({len(proj.checklist)} 项)】:\n{chk_summary or '尚未生成'}\n\n"
         f"【最近对话记录】:\n{recent_history}\n\n"
@@ -559,11 +676,12 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
             save_checklist(project_id, proj.checklist)
             resp_ast = await asyncio.to_thread(_load_response_ast_if_cached, proj)
             est_tok, est_cost, est_sec = await asyncio.to_thread(
-                _estimate_plan_metrics, proj.checklist, resp_ast
+                _estimate_plan_metrics, proj.checklist, resp_ast, proj.scoring_plan
             )
+            scoring_cnt = sum(1 for c in (proj.scoring_plan.criteria if proj.scoring_plan else []) if c.enabled)
             await EVENT_BUS.sync_and_broadcast_telemetry(
                 project_id,
-                total_items=sum(1 for x in proj.checklist if x.enabled),
+                total_items=sum(1 for x in proj.checklist if x.enabled) + scoring_cnt,
                 estimated_plan_tokens=est_tok,
                 estimated_plan_cost=est_cost,
                 estimated_plan_seconds=est_sec,

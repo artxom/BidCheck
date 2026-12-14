@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
   FileCheck2,
+  FileSpreadsheet,
   Upload,
   ArrowUp,
   Play,
@@ -10,17 +11,27 @@ import {
   Loader2,
   FolderOpen,
   Square,
+  X,
 } from 'lucide-react';
-import type { ChatMessage, DocumentSummary, ProjectDetail, WorkspaceSample } from '../types';
+import type {
+  ChatMessage,
+  DocumentSummary,
+  ProjectDetail,
+  ScoringDocSummary,
+  ScoringPlan,
+  WorkspaceSample,
+} from '../types';
 
 interface MasterChatPaneProps {
   project: ProjectDetail;
   samples: WorkspaceSample[];
-  uploadingRole: 'tender' | 'response' | null;
+  uploadingRole: 'tender' | 'response' | 'scoring' | null;
   uploadPct: number;
   sendingChat: boolean;
   onUploadFile: (role: 'tender' | 'response', file: File) => void;
-  onMountSample: (role: 'tender' | 'response', filename: string) => void;
+  onUploadScoringFile: (file: File) => void;
+  onDeleteScoringFile: () => void;
+  onMountSample: (role: 'tender' | 'response' | 'scoring', filename: string) => void;
   onSendMessage: (msg: string) => void;
   onTriggerPlan: (targetLot?: string) => void;
   onStartRun: (recheckOnly: boolean) => void;
@@ -119,7 +130,7 @@ const DocSlotCard: React.FC<DocSlotCardProps> = ({
   }, []);
 
   const roleSamples = samples.filter((s) => s.guessed_role === role);
-  const displaySamples = roleSamples.length > 0 ? roleSamples : samples;
+  const displaySamples = roleSamples.length > 0 ? roleSamples : samples.filter((s) => s.guessed_role !== 'scoring');
   const canBrowseResponse = readOnly && role === 'response' && Boolean(doc) && Boolean(onReadOnlyClick);
 
   return (
@@ -195,7 +206,10 @@ const DocSlotCard: React.FC<DocSlotCardProps> = ({
 
       <div className="flex items-center gap-1.5 shrink-0">
         {doc && !isUploading && (
-          <span className="text-[10.5px] text-[#8E8E93] tabular-nums">{doc.total_pages}页</span>
+          <span className="text-[10.5px] text-[#8E8E93] tabular-nums">
+            {doc.total_pages}页
+            {(doc.total_embedded_spreadsheets ?? 0) > 0 && ` · ${doc.total_embedded_spreadsheets}表`}
+          </span>
         )}
 
         {!readOnly && !isUploading && displaySamples.length > 0 && (
@@ -250,6 +264,195 @@ const DocSlotCard: React.FC<DocSlotCardProps> = ({
   );
 };
 
+interface ScoringSlotBarProps {
+  scoringDoc: ScoringDocSummary | null | undefined;
+  scoringPlan: ScoringPlan | null | undefined;
+  samples: WorkspaceSample[];
+  isUploading: boolean;
+  uploadPct: number;
+  readOnly?: boolean;
+  onSelectFile: (file: File) => void;
+  onDeleteFile: () => void;
+  onSelectSample: (filename: string) => void;
+}
+
+const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
+  scoringDoc,
+  scoringPlan,
+  samples,
+  isUploading,
+  uploadPct,
+  readOnly = false,
+  onSelectFile,
+  onDeleteFile,
+  onSelectSample,
+}) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [showPicker, setShowPicker] = useState(false);
+  const pickerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const h = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setShowPicker(false);
+      }
+    };
+    window.addEventListener('mousedown', h);
+    return () => window.removeEventListener('mousedown', h);
+  }, []);
+
+  const scoringSamples = samples.filter((s) => s.guessed_role === 'scoring');
+
+  return (
+    <div className="relative z-10 h-[38px] px-3.5 bg-[#FAFAFC]/65 dark:bg-[#1B1B1F]/65 border-b border-black/[0.06] dark:border-white/[0.07] flex items-center shrink-0">
+      <div
+        title={
+          scoringDoc
+            ? `${scoringDoc.filename}（${scoringDoc.sheet_names.join(' / ')}）`
+            : '上传独立评分表 Excel（.xlsx / .xls / .csv），留空则自动从招标文件提取或按行业惯例构思'
+        }
+        onDragOver={(e) => {
+          if (readOnly) return;
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => {
+          if (!readOnly) setDragOver(false);
+        }}
+        onDrop={(e) => {
+          if (readOnly) return;
+          e.preventDefault();
+          setDragOver(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f) onSelectFile(f);
+        }}
+        onClick={() => {
+          if (readOnly || isUploading) return;
+          inputRef.current?.click();
+        }}
+        className={`relative w-full h-[26px] rounded-[7px] px-2.5 flex items-center justify-between gap-2 transition-all ${
+          readOnly ? 'cursor-default' : 'cursor-pointer'
+        } ${
+          dragOver
+            ? 'border border-[#007AFF] dark:border-[#0A84FF] bg-[#007AFF]/[0.07] dark:bg-[#0A84FF]/[0.14]'
+            : scoringDoc
+              ? 'macos-card hover:border-black/[0.14] dark:hover:border-white/[0.16]'
+              : 'border border-dashed border-black/[0.12] dark:border-white/[0.13] bg-black/[0.015] dark:bg-white/[0.02] hover:bg-black/[0.035] dark:hover:bg-white/[0.045]'
+        }`}
+      >
+        {!readOnly && (
+          <input
+            ref={inputRef}
+            type="file"
+            accept=".xlsx,.xlsm,.xls,.csv"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) onSelectFile(f);
+              e.target.value = '';
+            }}
+          />
+        )}
+
+        <div className="flex items-center gap-1.5 min-w-0">
+          {isUploading ? (
+            <Loader2 className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#0A84FF] animate-spin shrink-0" />
+          ) : (
+            <FileSpreadsheet
+              className={`w-3.5 h-3.5 shrink-0 ${
+                scoringDoc
+                  ? 'text-[#34C759] dark:text-[#30D158]'
+                  : 'text-[#8E8E93] dark:text-[#8E8E93]'
+              }`}
+            />
+          )}
+          <span className="text-[11px] font-medium text-[#8E8E93] shrink-0">评分表</span>
+          <span
+            className={`text-[11.5px] truncate ${
+              scoringDoc
+                ? 'font-medium text-[#1D1D1F] dark:text-[#F5F5F7]'
+                : 'text-[#8E8E93] dark:text-[#636366]'
+            }`}
+          >
+            {isUploading
+              ? `导入中 ${uploadPct}%`
+              : scoringDoc
+                ? scoringDoc.filename
+                : readOnly
+                  ? scoringPlan?.source_label || '自动提取'
+                  : '上传 Excel（可选，留空自动提取）'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+          {scoringDoc && !isUploading && (
+            <span className="text-[10px] text-[#8E8E93] tabular-nums">
+              {scoringDoc.total_sheets}表
+            </span>
+          )}
+          {!scoringDoc && scoringPlan && !isUploading && (
+            <span className="px-1.5 py-[0.5px] rounded-[4px] bg-[#007AFF]/10 dark:bg-[#0A84FF]/18 text-[#007AFF] dark:text-[#409CFF] text-[10px] font-medium">
+              {scoringPlan.source_label}
+            </span>
+          )}
+          {!readOnly && scoringDoc && !isUploading && (
+            <button
+              type="button"
+              title="移除独立评分表（改用自动提取）"
+              onClick={onDeleteFile}
+              className="w-4 h-4 rounded-full hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#8E8E93] hover:text-[#FF3B30] dark:hover:text-[#FF6961] flex items-center justify-center transition-colors"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          {!readOnly && !isUploading && scoringSamples.length > 0 && (
+            <div ref={pickerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowPicker((v) => !v)}
+                title="工作区评分表样本"
+                className="w-5 h-5 rounded-[4px] text-[#8E8E93] hover:text-[#007AFF] dark:hover:text-[#409CFF] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+              >
+                <FolderOpen className="w-3 h-3" />
+              </button>
+              {showPicker && (
+                <div className="absolute top-full right-0 mt-1.5 w-64 max-w-[calc(100vw-32px)] rounded-[10px] macos-popover p-1 z-40">
+                  {scoringSamples.map((s) => (
+                    <button
+                      key={s.filename}
+                      type="button"
+                      onClick={() => {
+                        setShowPicker(false);
+                        onSelectSample(s.filename);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-[6px] text-[#1D1D1F] dark:text-[#F5F5F7] hover:bg-[#007AFF] dark:hover:bg-[#0A84FF] hover:text-white text-[11.5px] flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <span className="truncate">{s.filename}</span>
+                      <span className="text-[10px] opacity-65 shrink-0 tabular-nums">
+                        {s.size_mb}M
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {isUploading && (
+          <div className="absolute bottom-0 left-1 right-1 h-[2px] bg-black/[0.06] dark:bg-white/[0.08] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#007AFF] dark:bg-[#0A84FF] transition-all duration-200"
+              style={{ width: `${uploadPct}%` }}
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
   project,
   samples,
@@ -257,6 +460,8 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
   uploadPct,
   sendingChat,
   onUploadFile,
+  onUploadScoringFile,
+  onDeleteScoringFile,
   onMountSample,
   onSendMessage,
   onTriggerPlan,
@@ -328,6 +533,19 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
           }
         />
       </div>
+
+      {/* Independent Scoring Table Upload Zone (Optional Excel; auto-extract or industry convention if omitted) */}
+      <ScoringSlotBar
+        scoringDoc={project.scoring_doc}
+        scoringPlan={project.scoring_plan}
+        samples={samples}
+        isUploading={uploadingRole === 'scoring'}
+        uploadPct={uploadPct}
+        readOnly={readOnly}
+        onSelectFile={onUploadScoringFile}
+        onDeleteFile={onDeleteScoringFile}
+        onSelectSample={(fn) => onMountSample('scoring', fn)}
+      />
 
       {/* Conversation Stream */}
       <div className="flex-1 overflow-y-auto px-4 py-4">

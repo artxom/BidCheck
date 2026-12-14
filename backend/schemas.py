@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
-from backend.parsers.models import DeterministicFinding
+from backend.parsers.models import DeterministicFinding, TemplateFormatComparison
 
 
 CategoryType = Literal[
@@ -35,6 +35,24 @@ STATUS_LABELS: dict[str, str] = {
     "passed": "已响应",
     "partial": "待补充",
     "missing": "未响应",
+}
+
+ScoringSourceType = Literal["uploaded_excel", "tender_extracted", "industry_convention"]
+
+SCORING_SOURCE_LABELS: dict[str, str] = {
+    "uploaded_excel": "独立评分表",
+    "tender_extracted": "招标文件提取",
+    "industry_convention": "行业惯例构建",
+}
+
+ScoringDimType = Literal["technical", "commercial", "price", "poc", "other"]
+
+SCORING_DIM_LABELS: dict[str, str] = {
+    "technical": "技术评分",
+    "commercial": "商务资信",
+    "price": "报价评分",
+    "poc": "POC 演示",
+    "other": "其他评分",
 }
 
 
@@ -155,6 +173,109 @@ class CategoryStat(BaseModel):
     missing: int = 0
 
 
+class ScoringDocSummary(BaseModel):
+    doc_id: str
+    filename: str
+    file_ext: str = ".xlsx"
+    file_size_bytes: int = 0
+    sheet_names: list[str] = Field(default_factory=list)
+    total_sheets: int = 0
+    total_rows: int = 0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class OverallScoringDimension(BaseModel):
+    dim_id: str
+    name: str
+    dim_type: ScoringDimType = "other"
+    raw_max_score: float = 100.0
+    weight: float = 1.0
+    weighted_max_score: float = 0.0
+    description: str = ""
+    evaluable_from_bid: bool = True
+    linked_table: Literal["technical", "overall"] = "overall"
+
+
+class ScoringCriterionItem(BaseModel):
+    criterion_id: str
+    order_index: int = 0
+    table_type: Literal["technical", "overall"] = "technical"
+    dimension_id: str = "DIM-TECH"
+    dim_type: ScoringDimType = "technical"
+    category: str = ""
+    title: str
+    max_score: float = 10.0
+    scoring_rules: str = ""
+    tender_source: str = ""
+    search_keywords: list[str] = Field(default_factory=list)
+    requires_vision: bool = False
+    evaluable_from_bid: bool = True
+    enabled: bool = True
+
+    score_status: Literal["pending", "running", "scored", "estimated", "not_evaluable", "failed"] = "pending"
+    awarded_score: float | None = None
+    score_tier: str = ""
+    matched_sections: list[MatchedSectionRef] = Field(default_factory=list)
+    tender_evidence: str = ""
+    response_evidence: str = ""
+    media_ids: list[str] = Field(default_factory=list)
+    vision_verified: bool = False
+    vision_note: str = ""
+    rationale: str = ""
+    improvement_tip: str = ""
+    scored_by_model: str = ""
+    duration_ms: int = 0
+
+
+class ScoringPlan(BaseModel):
+    source: ScoringSourceType = "tender_extracted"
+    source_label: str = "招标文件提取"
+    source_note: str = ""
+    scoring_mode: Literal["weighted", "direct_points"] = "direct_points"
+    total_max_score: float = 100.0
+    technical_max_score: float = 0.0
+    overall_dimensions: list[OverallScoringDimension] = Field(default_factory=list)
+    criteria: list[ScoringCriterionItem] = Field(default_factory=list)
+
+
+class ScoringDimensionSummary(BaseModel):
+    dim_id: str
+    name: str
+    dim_type: ScoringDimType = "other"
+    raw_scored: float = 0.0
+    raw_max_score: float = 0.0
+    weight: float = 1.0
+    weighted_score: float = 0.0
+    weighted_max_score: float = 0.0
+    score_rate_pct: float = 0.0
+    status: Literal["scored", "estimated", "partial", "not_evaluable"] = "scored"
+    item_count: int = 0
+    scored_count: int = 0
+    note: str = ""
+
+
+class ScoringSummary(BaseModel):
+    source: ScoringSourceType = "tender_extracted"
+    source_label: str = "招标文件提取"
+    source_note: str = ""
+    scoring_mode: Literal["weighted", "direct_points"] = "direct_points"
+    final_score: float = 0.0
+    final_max_score: float = 100.0
+    final_rate_pct: float = 0.0
+    grade_label: str = ""
+    technical_score: float = 0.0
+    technical_max_score: float = 0.0
+    technical_weighted_score: float = 0.0
+    technical_weighted_max: float = 0.0
+    evaluated_score: float = 0.0
+    evaluated_max_score: float = 0.0
+    dimension_summaries: list[ScoringDimensionSummary] = Field(default_factory=list)
+    estimated_dimensions: list[str] = Field(default_factory=list)
+    top_deductions: list[str] = Field(default_factory=list)
+    total_criteria: int = 0
+    scored_criteria: int = 0
+
+
 class InspectionReport(BaseModel):
     generated_at: str
     project_name: str = ""
@@ -174,6 +295,8 @@ class InspectionReport(BaseModel):
     minor_issue_count: int = 0
     category_stats: list[CategoryStat] = Field(default_factory=list)
     deterministic_findings: list[DeterministicFinding] = Field(default_factory=list)
+    template_comparisons: list[TemplateFormatComparison] = Field(default_factory=list)
+    scoring_summary: ScoringSummary | None = None
 
 
 class DocumentSummary(BaseModel):
@@ -186,6 +309,8 @@ class DocumentSummary(BaseModel):
     total_chars: int
     total_tables: int
     total_images: int
+    total_embedded_spreadsheets: int = 0
+    embedded_spreadsheet_names: list[str] = Field(default_factory=list)
     detected_lots: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     deterministic_count: int = 0
@@ -210,6 +335,8 @@ class ProjectDetail(BaseModel):
     target_lot: str = ""
     tender_doc: DocumentSummary | None = None
     response_doc: DocumentSummary | None = None
+    scoring_doc: ScoringDocSummary | None = None
+    scoring_plan: ScoringPlan | None = None
     telemetry: TelemetrySnapshot
     checklist: list[ChecklistItem] = Field(default_factory=list)
     report: InspectionReport | None = None

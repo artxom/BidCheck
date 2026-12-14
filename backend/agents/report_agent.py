@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from backend.agents.scoring_engine import aggregate_scoring_summary
 from backend.db import append_message, get_project, now_iso, update_project_fields
 from backend.llm.gateway import EVENT_BUS, LLM_GATEWAY
 from backend.llm.prompts import REPORT_ASSEMBLER_SYSTEM_PROMPT
@@ -12,6 +13,7 @@ from backend.schemas import (
     STATUS_LABELS,
     CategoryStat,
     InspectionReport,
+    ScoringSummary,
 )
 
 
@@ -62,15 +64,22 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
             )
         )
 
+    scoring_summary: ScoringSummary | None = None
+    if proj.scoring_plan and proj.scoring_plan.criteria:
+        scoring_summary = aggregate_scoring_summary(proj.scoring_plan)
+
+    scoring_total_cnt = scoring_summary.total_criteria if scoring_summary else 0
+    total_work = total + scoring_total_cnt
+
     await EVENT_BUS.sync_and_broadcast_telemetry(
         project_id,
         stage="assembling_report",
         stage_label="汇总中",
-        completed_items=total,
-        total_items=total,
+        completed_items=total_work,
+        total_items=total_work,
     )
 
-    # Build digest of all items & deterministic redlines for Report Assembler Agent
+    # Build digest of all items, template comparisons, scoring results & deterministic redlines
     item_lines: list[str] = []
     for it in enabled_items:
         loc_str = " / ".join(f"{m.breadcrumb}({m.page_label})" for m in it.matched_sections[:2]) or "未定位"
@@ -85,6 +94,26 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         for d in response_ast.deterministic_findings[:25]
     ]
 
+    tpl_lines = [
+        f"- 模板《{tc.tender_filename}/{tc.tender_sheet_name}》=> {tc.status}: {tc.summary}"
+        for tc in response_ast.template_comparisons
+    ]
+
+    scoring_block = ""
+    if scoring_summary:
+        dim_lines = [
+            f"  - {d.name}: 原始 {d.raw_scored:g}/{d.raw_max_score:g} × 权重 {int(round(d.weight*100))}% = 加权 {d.weighted_score:g}/{d.weighted_max_score:g}（{d.note or '实评'}）"
+            for d in scoring_summary.dimension_summaries
+        ]
+        ded_lines = [f"  - {x}" for x in scoring_summary.top_deductions[:5]]
+        scoring_block = (
+            f"\n\n【模拟评分汇总（来源：{scoring_summary.source_label}）】:\n"
+            f"- 最终综合评分：{scoring_summary.final_score:g} / {scoring_summary.final_max_score:g}（{scoring_summary.grade_label}）\n"
+            f"- 技术标得分：{scoring_summary.technical_score:g} / {scoring_summary.technical_max_score:g}（加权折算 {scoring_summary.technical_weighted_score:g} / {scoring_summary.technical_weighted_max:g}）\n"
+            f"- 总评分表分维汇总:\n" + "\n".join(dim_lines) + "\n"
+            + (f"- 主要失分项:\n" + "\n".join(ded_lines) if ded_lines else "")
+        )
+
     assembler_input = (
         f"项目名称：{proj.name}\n"
         f"目标标段：{proj.target_lot or '全标段'}\n"
@@ -92,6 +121,8 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         f"其中废标红线风险点 {fatal_issues} 处，评分扣分风险 {score_issues} 处，形式瑕疵 {minor_issues} 处。\n\n"
         f"【逐项检查明细】:\n" + "\n".join(item_lines) + "\n\n"
         f"【内置确定性形式扫描发现】:\n" + ("\n".join(det_lines) if det_lines else "无异常")
+        + ("\n\n【招标 Excel 附件模板格式比对】:\n" + "\n".join(tpl_lines) if tpl_lines else "")
+        + scoring_block
     )
 
     # Fallback defaults in case report_assembler API errors at the very end
@@ -173,6 +204,8 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         minor_issue_count=minor_issues,
         category_stats=cat_stats,
         deterministic_findings=response_ast.deterministic_findings,
+        template_comparisons=response_ast.template_comparisons,
+        scoring_summary=scoring_summary,
     )
 
     update_project_fields(project_id, report_json=report.model_dump_json(), stage="completed")
@@ -180,14 +213,25 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         project_id,
         stage="completed",
         stage_label="已完成",
-        completed_items=total,
-        total_items=total,
+        completed_items=total_work,
+        total_items=total_work,
     )
     await EVENT_BUS.emit(project_id, "report_ready", report.model_dump())
 
+    score_headline = ""
+    if scoring_summary:
+        score_headline = (
+            f"\n- 最终评分 **`{scoring_summary.final_score:g} / {scoring_summary.final_max_score:g}`**（{scoring_summary.grade_label} · {scoring_summary.source_label}）"
+            + (
+                f" · 技术标 `{scoring_summary.technical_score:g}/{scoring_summary.technical_max_score:g}`"
+                if scoring_summary.technical_max_score > 0
+                else ""
+            )
+        )
     msg_body = (
         f"**{report.verdict_label}** · 就绪度 `{report.readiness_score}/100`\n\n"
-        f"- 通过 `{passed}` · 待补充 `{partial}` · 未响应 `{missing}` · 红线 `{fatal_issues}`\n\n"
+        f"- 通过 `{passed}` · 待补充 `{partial}` · 未响应 `{missing}` · 红线 `{fatal_issues}`"
+        f"{score_headline}\n\n"
         f"{report.executive_summary}"
     )
     chat_msg = append_message(
@@ -195,7 +239,12 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         role="assistant",
         content=msg_body,
         msg_type="report_ready",
-        meta={"verdict": report.overall_verdict, "readiness_score": report.readiness_score},
+        meta={
+            "verdict": report.overall_verdict,
+            "readiness_score": report.readiness_score,
+            "final_score": scoring_summary.final_score if scoring_summary else None,
+            "final_max_score": scoring_summary.final_max_score if scoring_summary else None,
+        },
     )
     await EVENT_BUS.emit(project_id, "chat_message", chat_msg.model_dump())
     return report

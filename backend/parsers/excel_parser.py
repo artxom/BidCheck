@@ -1,0 +1,844 @@
+"""Unified Excel (.xlsx / .xlsm / .xls / .csv) & OLE2 embedded workbook parser.
+
+Supports:
+1. Standard OOXML workbooks (.xlsx / .xlsm) via openpyxl with merged-cell expansion & percentage formatting.
+2. OLE2 Compound File containers (.bin / .xls) embedded inside Word (.docx) files via a zero-dependency
+   pure-Python CFB reader:
+   - Unwraps `Package` streams (embedded .xlsx inside OLE2)
+   - Unwraps `\\x01Ole10Native` streams (Word "Insert Object -> From File" wrappers)
+   - Parses `Workbook` / `Book` streams (classic Excel 97-2003 BIFF8 .xls)
+3. CSV files with UTF-8-SIG / UTF-8 / GB18030 / GBK auto-decoding.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import struct
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from openpyxl import load_workbook
+
+from backend.parsers.models import (
+    EmbeddedSpreadsheet,
+    EmbeddedSpreadsheetSheet,
+    EmptyCellAlert,
+)
+
+OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+ZIP_MAGIC = b"PK\x03\x04"
+
+HEADER_HINT_TOKENS = (
+    "序号",
+    "编号",
+    "名称",
+    "项目",
+    "指标",
+    "分值",
+    "分数",
+    "评分",
+    "权重",
+    "标准",
+    "细则",
+    "单价",
+    "总价",
+    "合价",
+    "报价",
+    "金额",
+    "数量",
+    "单位",
+    "规格",
+    "型号",
+    "品牌",
+    "税率",
+    "要求",
+    "说明",
+    "备注",
+    "偏离",
+    "满足",
+    "响应",
+    "类别",
+    "模块",
+    "功能",
+    "人员",
+    "级别",
+)
+
+
+def _clean_cell_text(val: Any, number_format: str = "") -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "是" if val else "否"
+    if isinstance(val, (int, float)):
+        if "%" in (number_format or ""):
+            pct = val * 100.0
+            if abs(pct - round(pct)) < 1e-6:
+                return f"{int(round(pct))}%"
+            return f"{pct:.2f}".rstrip("0").rstrip(".") + "%"
+        if isinstance(val, float):
+            if abs(val - round(val)) < 1e-9:
+                return str(int(round(val)))
+            return f"{val:.4f}".rstrip("0").rstrip(".")
+        return str(val)
+    text = str(val).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t\u3000]+", " ", ln).strip() for ln in text.split("\n")]
+    lines = [ln for ln in lines if ln]
+    return " / ".join(lines)
+
+
+def _trim_grid(rows: list[list[str]], max_rows: int = 400, max_cols: int = 40) -> list[list[str]]:
+    """Trim trailing empty rows and trailing empty columns while capping extreme sheets."""
+    if not rows:
+        return []
+    clipped = [r[:max_cols] for r in rows[:max_rows]]
+    # Drop completely empty leading/trailing rows
+    while clipped and not any(c.strip() for c in clipped[-1]):
+        clipped.pop()
+    while clipped and not any(c.strip() for c in clipped[0]):
+        clipped.pop(0)
+    if not clipped:
+        return []
+
+    max_used_col = 0
+    for r in clipped:
+        for idx, c in enumerate(r):
+            if c.strip():
+                max_used_col = max(max_used_col, idx + 1)
+    if max_used_col == 0:
+        return []
+
+    normalized: list[list[str]] = []
+    for r in clipped:
+        row = r[:max_used_col]
+        if len(row) < max_used_col:
+            row = row + [""] * (max_used_col - len(row))
+        # Skip completely blank separator rows in the middle? Keep up to 1? Better drop fully empty rows.
+        if any(c.strip() for c in row):
+            normalized.append(row)
+    return normalized
+
+
+def _detect_header_row_idx(rows: list[list[str]]) -> int:
+    """Detect the primary column header row index (skipping merged title banners)."""
+    if not rows:
+        return 0
+    if len(rows) == 1:
+        return 0
+
+    best_idx = 0
+    best_score = -1.0
+    col_count = max(len(r) for r in rows)
+
+    for idx, row in enumerate(rows[: min(8, len(rows))]):
+        non_empty = [c.strip() for c in row if c.strip()]
+        distinct = set(non_empty)
+        if not non_empty:
+            continue
+        # Merged banner row (same value repeated across all columns, or 1 single cell on multi-col sheet)
+        if col_count >= 3 and len(distinct) <= 1:
+            continue
+        # Banner/metadata line with long prose sentence
+        avg_len = sum(len(c) for c in non_empty) / max(1, len(non_empty))
+        hint_hits = sum(1 for c in distinct if any(tok in c for tok in HEADER_HINT_TOKENS))
+        fill_ratio = len(non_empty) / max(1, col_count)
+        numeric_only = sum(1 for c in non_empty if re.fullmatch(r"[\d.,%¥￥+-]+", c))
+
+        score = (
+            hint_hits * 3.0
+            + fill_ratio * 2.5
+            + (len(distinct) / max(1, col_count)) * 2.0
+            - (numeric_only / max(1, len(non_empty))) * 4.0
+            - (1.5 if avg_len > 28 else 0.0)
+            - idx * 0.15
+        )
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx
+
+
+def _build_sheet_model(
+    sheet_name: str,
+    raw_rows: list[list[str]],
+    merged_ranges: list[str] | None = None,
+) -> EmbeddedSpreadsheetSheet | None:
+    rows = _trim_grid(raw_rows)
+    if not rows:
+        return None
+    max_cols = max((len(r) for r in rows), default=0)
+    header_row_idx = _detect_header_row_idx(rows)
+    headers = rows[header_row_idx] if header_row_idx < len(rows) else rows[0]
+
+    # Detect empty cells below header row
+    empty_alerts: list[EmptyCellAlert] = []
+    if len(rows) > header_row_idx + 1 and max_cols >= 2:
+        for r_idx in range(header_row_idx + 1, len(rows)):
+            r = rows[r_idx]
+            row_ctx = " | ".join(c for c in r[:2] if c.strip())[:60]
+            for c_idx, val in enumerate(r):
+                hdr = headers[c_idx] if c_idx < len(headers) else f"列{c_idx + 1}"
+                if not val.strip() and hdr and not any(skip in hdr for skip in ("备注", "说明")):
+                    if len(empty_alerts) < 25:
+                        empty_alerts.append(
+                            EmptyCellAlert(
+                                row_idx=r_idx + 1,
+                                col_idx=c_idx + 1,
+                                col_header=hdr[:30],
+                                row_context=row_ctx,
+                            )
+                        )
+
+    # Render Markdown table (preserving banner titles above header as notes)
+    md_lines: list[str] = []
+    for pre_idx in range(header_row_idx):
+        pre_vals = list(dict.fromkeys(c.strip() for c in rows[pre_idx] if c.strip()))
+        if pre_vals:
+            md_lines.append(" ".join(pre_vals)[:240])
+
+    def _fmt_row(cells: list[str]) -> str:
+        escaped = [c.replace("|", "｜").replace("\n", " ")[:180] for c in cells]
+        return "| " + " | ".join(escaped) + " |"
+
+    md_lines.append(_fmt_row(headers))
+    md_lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+    for r in rows[header_row_idx + 1 :]:
+        md_lines.append(_fmt_row(r))
+
+    return EmbeddedSpreadsheetSheet(
+        sheet_name=sheet_name,
+        row_count=len(rows),
+        col_count=max_cols,
+        header_row_idx=header_row_idx,
+        headers=headers,
+        rows=rows,
+        merged_ranges=merged_ranges or [],
+        markdown="\n".join(md_lines),
+        empty_cells=empty_alerts,
+    )
+
+
+def _parse_xlsx_bytes(raw_bytes: bytes) -> list[EmbeddedSpreadsheetSheet]:
+    wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=False)
+    sheets: list[EmbeddedSpreadsheetSheet] = []
+    try:
+        for ws in wb.worksheets:
+            if ws.sheet_state == "veryHidden":
+                continue
+            max_r = min(ws.max_row or 0, 400)
+            max_c = min(ws.max_column or 0, 40)
+            if max_r == 0 or max_c == 0:
+                continue
+
+            grid: list[list[str]] = [[""] * max_c for _ in range(max_r)]
+            for r_idx in range(1, max_r + 1):
+                for c_idx in range(1, max_c + 1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    grid[r_idx - 1][c_idx - 1] = _clean_cell_text(
+                        cell.value, str(cell.number_format or "")
+                    )
+
+            merged_ranges: list[str] = []
+            for mrange in ws.merged_cells.ranges:
+                merged_ranges.append(str(mrange))
+                min_c, min_r, mr_max_c, mr_max_r = mrange.bounds
+                if min_r > max_r or min_c > max_c:
+                    continue
+                top_val = grid[min_r - 1][min_c - 1]
+                if not top_val:
+                    continue
+                for rr in range(min_r, min(mr_max_r, max_r) + 1):
+                    for cc in range(min_c, min(mr_max_c, max_c) + 1):
+                        if not grid[rr - 1][cc - 1]:
+                            grid[rr - 1][cc - 1] = top_val
+
+            sheet_model = _build_sheet_model(ws.title, grid, merged_ranges)
+            if sheet_model is not None:
+                sheets.append(sheet_model)
+    finally:
+        wb.close()
+    return sheets
+
+
+def _parse_csv_bytes(raw_bytes: bytes, sheet_name: str = "Sheet1") -> list[EmbeddedSpreadsheetSheet]:
+    text: str | None = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        return []
+
+    reader = csv.reader(io.StringIO(text))
+    rows: list[list[str]] = []
+    for row in reader:
+        rows.append([_clean_cell_text(c) for c in row])
+        if len(rows) >= 400:
+            break
+    sheet = _build_sheet_model(sheet_name, rows)
+    return [sheet] if sheet else []
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python OLE2 Compound Binary File (CFB) Reader & BIFF8 (.xls) Parser
+# ---------------------------------------------------------------------------
+
+
+def _extract_ole2_streams(data: bytes) -> dict[str, bytes]:
+    """Minimal spec-compliant OLE2 Compound File (CFB) stream extractor."""
+    if len(data) < 512 or data[:8] != OLE2_MAGIC:
+        return {}
+
+    sector_shift = struct.unpack_from("<H", data, 30)[0]
+    mini_sector_shift = struct.unpack_from("<H", data, 32)[0]
+    if sector_shift not in (9, 12) or mini_sector_shift > sector_shift:
+        return {}
+    sec_size = 1 << sector_shift
+    mini_sec_size = 1 << mini_sector_shift
+
+    first_dir_sector = struct.unpack_from("<I", data, 48)[0]
+    mini_cutoff = struct.unpack_from("<I", data, 56)[0]
+    first_minifat_sector = struct.unpack_from("<I", data, 60)[0]
+    first_difat_sector = struct.unpack_from("<I", data, 68)[0]
+    num_difat_sectors = struct.unpack_from("<I", data, 72)[0]
+
+    ENDOFCHAIN = 0xFFFFFFFE
+    FREESECT = 0xFFFFFFFF
+
+    def _read_sector(sec_id: int) -> bytes:
+        off = (sec_id + 1) * sec_size
+        if off < 0 or off >= len(data):
+            return b""
+        return data[off : off + sec_size]
+
+    # Collect FAT sector IDs from header DIFAT (109 entries) + chained DIFAT sectors
+    fat_sectors: list[int] = []
+    for i in range(109):
+        sid = struct.unpack_from("<I", data, 76 + i * 4)[0]
+        if sid not in (FREESECT, ENDOFCHAIN):
+            fat_sectors.append(sid)
+
+    difat_sid = first_difat_sector
+    difat_steps = 0
+    while difat_sid not in (FREESECT, ENDOFCHAIN) and difat_steps < max(1, num_difat_sectors + 4):
+        difat_steps += 1
+        buf = _read_sector(difat_sid)
+        if len(buf) < sec_size:
+            break
+        entries_per_sec = sec_size // 4 - 1
+        for i in range(entries_per_sec):
+            sid = struct.unpack_from("<I", buf, i * 4)[0]
+            if sid not in (FREESECT, ENDOFCHAIN):
+                fat_sectors.append(sid)
+        difat_sid = struct.unpack_from("<I", buf, entries_per_sec * 4)[0]
+
+    # Build FAT table
+    fat: list[int] = []
+    for fsid in fat_sectors:
+        buf = _read_sector(fsid)
+        if not buf:
+            continue
+        cnt = len(buf) // 4
+        fat.extend(struct.unpack_from(f"<{cnt}I", buf, 0))
+
+    def _read_chain(start_sid: int, max_len: int | None = None) -> bytes:
+        out = bytearray()
+        sid = start_sid
+        visited: set[int] = set()
+        while sid < len(fat) and sid not in (ENDOFCHAIN, FREESECT) and sid not in visited:
+            visited.add(sid)
+            out.extend(_read_sector(sid))
+            if max_len is not None and len(out) >= max_len:
+                return bytes(out[:max_len])
+            sid = fat[sid]
+        return bytes(out[:max_len] if max_len is not None else out)
+
+    # Read directory stream
+    dir_bytes = _read_chain(first_dir_sector)
+    if not dir_bytes:
+        return {}
+
+    entries: list[tuple[str, int, int, int]] = []
+    for off in range(0, len(dir_bytes) - 127, 128):
+        name_len = struct.unpack_from("<H", dir_bytes, off + 64)[0]
+        obj_type = dir_bytes[off + 66]
+        if obj_type == 0 or name_len < 2 or name_len > 64:
+            continue
+        raw_name = dir_bytes[off : off + name_len - 2]
+        name = raw_name.decode("utf-16le", errors="ignore")
+        start_sec = struct.unpack_from("<I", dir_bytes, off + 116)[0]
+        stream_size = struct.unpack_from("<Q", dir_bytes, off + 120)[0]
+        if sec_size == 512:
+            stream_size &= 0xFFFFFFFF
+        entries.append((name, obj_type, start_sec, stream_size))
+
+    # Build MiniFAT & Root Mini-Stream
+    minifat: list[int] = []
+    if first_minifat_sector not in (ENDOFCHAIN, FREESECT):
+        mf_bytes = _read_chain(first_minifat_sector)
+        cnt = len(mf_bytes) // 4
+        minifat = list(struct.unpack_from(f"<{cnt}I", mf_bytes, 0))
+
+    root_mini_stream = b""
+    for name, obj_type, start_sec, stream_size in entries:
+        if obj_type == 5:  # Root Entry
+            root_mini_stream = _read_chain(start_sec, stream_size)
+            break
+
+    def _read_mini_chain(start_sid: int, stream_size: int) -> bytes:
+        out = bytearray()
+        sid = start_sid
+        visited: set[int] = set()
+        while sid < len(minifat) and sid not in (ENDOFCHAIN, FREESECT) and sid not in visited:
+            visited.add(sid)
+            off = sid * mini_sec_size
+            out.extend(root_mini_stream[off : off + mini_sec_size])
+            if len(out) >= stream_size:
+                break
+            sid = minifat[sid]
+        return bytes(out[:stream_size])
+
+    streams: dict[str, bytes] = {}
+    for name, obj_type, start_sec, stream_size in entries:
+        if obj_type != 2 or stream_size == 0:  # Stream object only
+            continue
+        if stream_size < mini_cutoff and root_mini_stream and minifat:
+            streams[name] = _read_mini_chain(start_sec, stream_size)
+        else:
+            streams[name] = _read_chain(start_sec, stream_size)
+    return streams
+
+
+def _unwrap_ole10_native(stream_bytes: bytes) -> tuple[str, bytes] | None:
+    """Parse Microsoft \\x01Ole10Native embedded file wrapper -> (original_filename, payload_bytes)."""
+    if len(stream_bytes) < 16:
+        return None
+    try:
+        # Format: [4B total_size][2B flags=0x0002][ANSI label\0][ANSI org_path\0][4B flags2][4B temp_len][temp_path\0][4B data_len][data]
+        pos = 4  # skip total_size
+        flags = struct.unpack_from("<H", stream_bytes, pos)[0]
+        if flags != 2:
+            # Fallback: scan for ZIP or OLE2 magic directly inside stream
+            for magic, ext in ((ZIP_MAGIC, ".xlsx"), (OLE2_MAGIC, ".xls")):
+                idx = stream_bytes.find(magic)
+                if idx != -1:
+                    return f"embedded{ext}", stream_bytes[idx:]
+            return None
+        pos += 2
+
+        def _read_cstr(start: int) -> tuple[str, int]:
+            nul = stream_bytes.find(b"\x00", start)
+            if nul == -1:
+                raise ValueError("unterminated string")
+            raw = stream_bytes[start:nul]
+            for enc in ("utf-8", "gb18030", "latin-1"):
+                try:
+                    return raw.decode(enc), nul + 1
+                except UnicodeDecodeError:
+                    continue
+            return raw.decode("latin-1", errors="ignore"), nul + 1
+
+        label, pos = _read_cstr(pos)
+        _orig_path, pos = _read_cstr(pos)
+        pos += 4  # flags2
+        if pos + 4 > len(stream_bytes):
+            return None
+        temp_len = struct.unpack_from("<I", stream_bytes, pos)[0]
+        pos += 4 + temp_len
+        if pos + 4 > len(stream_bytes):
+            return None
+        data_len = struct.unpack_from("<I", stream_bytes, pos)[0]
+        pos += 4
+        payload = stream_bytes[pos : pos + data_len]
+        if payload:
+            return Path(label).name or "embedded.xlsx", payload
+    except Exception:
+        pass
+
+    for magic, ext in ((ZIP_MAGIC, ".xlsx"), (OLE2_MAGIC, ".xls")):
+        idx = stream_bytes.find(magic)
+        if idx != -1:
+            return f"embedded{ext}", stream_bytes[idx:]
+    return None
+
+
+def _decode_rk(rk_val: int) -> float:
+    is_div100 = bool(rk_val & 0x01)
+    is_int = bool(rk_val & 0x02)
+    if is_int:
+        # Signed 30-bit integer (arithmetic right shift by 2)
+        signed = struct.unpack("<i", struct.pack("<I", rk_val))[0]
+        val: float = float(signed >> 2)
+    else:
+        raw_double = struct.pack("<II", 0, rk_val & 0xFFFFFFFC)
+        val = struct.unpack("<d", raw_double)[0]
+    return val / 100.0 if is_div100 else val
+
+
+def _read_biff8_unicode_str(
+    chunks: list[bytes], chunk_idx: int, offset: int, char_count_bytes: int = 2
+) -> tuple[str, int, int]:
+    """Read a BIFF8 XLUnicodeString potentially spanning CONTINUE chunks."""
+
+    def _ensure(ci: int, off: int, needed: int) -> tuple[int, int]:
+        while ci < len(chunks) and off >= len(chunks[ci]):
+            off -= len(chunks[ci])
+            ci += 1
+        return ci, off
+
+    chunk_idx, offset = _ensure(chunk_idx, offset, char_count_bytes)
+    if chunk_idx >= len(chunks):
+        return "", chunk_idx, offset
+
+    buf = chunks[chunk_idx]
+    if char_count_bytes == 1:
+        cch = buf[offset]
+        offset += 1
+    else:
+        if offset + 2 > len(buf):
+            return "", len(chunks), 0
+        cch = struct.unpack_from("<H", buf, offset)[0]
+        offset += 2
+
+    if offset >= len(buf):
+        chunk_idx += 1
+        offset = 0
+        if chunk_idx >= len(chunks):
+            return "", chunk_idx, offset
+        buf = chunks[chunk_idx]
+
+    flags = buf[offset]
+    offset += 1
+    is_utf16 = bool(flags & 0x01)
+    has_ext = bool(flags & 0x04)
+    has_rich = bool(flags & 0x08)
+
+    rt_runs = 0
+    if has_rich:
+        rt_runs = struct.unpack_from("<H", buf, offset)[0]
+        offset += 2
+    ext_len = 0
+    if has_ext:
+        ext_len = struct.unpack_from("<I", buf, offset)[0]
+        offset += 4
+
+    chars_remaining = cch
+    out_parts: list[str] = []
+    while chars_remaining > 0 and chunk_idx < len(chunks):
+        cur = chunks[chunk_idx]
+        avail_bytes = len(cur) - offset
+        if avail_bytes <= 0:
+            chunk_idx += 1
+            offset = 0
+            if chunk_idx >= len(chunks):
+                break
+            cur = chunks[chunk_idx]
+            # CONTINUE chunk begins with 1-byte encoding flag for split string
+            is_utf16 = bool(cur[0] & 0x01)
+            offset = 1
+            avail_bytes = len(cur) - offset
+
+        bpc = 2 if is_utf16 else 1
+        take_chars = min(chars_remaining, avail_bytes // bpc)
+        if take_chars <= 0:
+            break
+        raw_slice = cur[offset : offset + take_chars * bpc]
+        offset += take_chars * bpc
+        chars_remaining -= take_chars
+        out_parts.append(
+            raw_slice.decode("utf-16le", errors="ignore")
+            if is_utf16
+            else raw_slice.decode("latin-1", errors="ignore")
+        )
+
+    # Skip rich-text & phonetic tail bytes (can also span CONTINUE chunks)
+    skip_bytes = rt_runs * 4 + ext_len
+    while skip_bytes > 0 and chunk_idx < len(chunks):
+        avail = len(chunks[chunk_idx]) - offset
+        if skip_bytes <= avail:
+            offset += skip_bytes
+            skip_bytes = 0
+        else:
+            skip_bytes -= avail
+            chunk_idx += 1
+            offset = 0
+
+    return "".join(out_parts), chunk_idx, offset
+
+
+def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
+    """Pure-Python BIFF8 Excel 97-2003 Workbook stream parser."""
+    if len(wb_stream) < 16:
+        return []
+
+    # Parse all records sequentially as (offset, rec_id, payload)
+    records: list[tuple[int, int, bytes]] = []
+    pos = 0
+    while pos + 4 <= len(wb_stream):
+        rec_id, rec_len = struct.unpack_from("<HH", wb_stream, pos)
+        payload = wb_stream[pos + 4 : pos + 4 + rec_len]
+        records.append((pos, rec_id, payload))
+        pos += 4 + rec_len
+        if rec_id == 0x0000 and rec_len == 0:
+            break
+
+    # Pass 1 (Workbook Globals): collect BOUNDSHEET + SST
+    sheet_defs: list[tuple[int, str]] = []
+    sst: list[str] = []
+
+    idx = 0
+    while idx < len(records):
+        _off, rec_id, payload = records[idx]
+        if rec_id == 0x000A:  # EOF of workbook globals
+            break
+        if rec_id == 0x0085 and len(payload) >= 8:  # BOUNDSHEET
+            sheet_off = struct.unpack_from("<I", payload, 0)[0]
+            sheet_type = payload[5]
+            if sheet_type == 0:  # Worksheet
+                name, _, _ = _read_biff8_unicode_str([payload], 0, 6, char_count_bytes=1)
+                sheet_defs.append((sheet_off, name or f"Sheet{len(sheet_defs) + 1}"))
+        elif rec_id == 0x00FC and len(payload) >= 8:  # SST
+            unique_cnt = struct.unpack_from("<I", payload, 4)[0]
+            chunks = [payload[8:]]
+            j = idx + 1
+            while j < len(records) and records[j][1] == 0x003C:  # CONTINUE
+                chunks.append(records[j][2])
+                j += 1
+            ci, coff = 0, 0
+            for _ in range(min(unique_cnt, 50000)):
+                s_val, ci, coff = _read_biff8_unicode_str(chunks, ci, coff, char_count_bytes=2)
+                sst.append(s_val)
+            idx = j - 1
+        idx += 1
+
+    # Map offset -> record index for each sheet
+    off_to_rec_idx = {off: i for i, (off, _, _) in enumerate(records)}
+    sheets: list[EmbeddedSpreadsheetSheet] = []
+
+    for s_off, s_name in sheet_defs:
+        start_i = off_to_rec_idx.get(s_off)
+        if start_i is None:
+            continue
+        cells: dict[tuple[int, int], str] = {}
+        merged: list[tuple[int, int, int, int]] = []
+        last_formula_coord: tuple[int, int] | None = None
+        max_r, max_c = 0, 0
+
+        for k in range(start_i, len(records)):
+            _, rec_id, payload = records[k]
+            if rec_id == 0x000A and k > start_i:  # EOF
+                break
+            if rec_id == 0x00FD and len(payload) >= 10:  # LABELSST
+                r, c, _xf, sst_idx = struct.unpack_from("<HHHI", payload, 0)
+                val = sst[sst_idx] if sst_idx < len(sst) else ""
+                cells[(r, c)] = _clean_cell_text(val)
+                max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
+                last_formula_coord = None
+            elif rec_id in (0x0204, 0x00D6) and len(payload) >= 9:  # LABEL / RSTRING
+                r, c, _xf = struct.unpack_from("<HHH", payload, 0)
+                val, _, _ = _read_biff8_unicode_str([payload], 0, 6, char_count_bytes=2)
+                cells[(r, c)] = _clean_cell_text(val)
+                max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
+                last_formula_coord = None
+            elif rec_id == 0x0203 and len(payload) >= 14:  # NUMBER
+                r, c, _xf, num = struct.unpack_from("<HHHd", payload, 0)
+                cells[(r, c)] = _clean_cell_text(num)
+                max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
+                last_formula_coord = None
+            elif rec_id == 0x027E and len(payload) >= 10:  # RK
+                r, c, _xf, rk = struct.unpack_from("<HHHI", payload, 0)
+                cells[(r, c)] = _clean_cell_text(_decode_rk(rk))
+                max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
+                last_formula_coord = None
+            elif rec_id == 0x00BD and len(payload) >= 6:  # MULRK
+                r, c_first = struct.unpack_from("<HH", payload, 0)
+                c_last = struct.unpack_from("<H", payload, len(payload) - 2)[0]
+                off_rk = 4
+                for c in range(c_first, c_last + 1):
+                    if off_rk + 6 > len(payload) - 2:
+                        break
+                    _xf, rk = struct.unpack_from("<HI", payload, off_rk)
+                    off_rk += 6
+                    cells[(r, c)] = _clean_cell_text(_decode_rk(rk))
+                    max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
+                last_formula_coord = None
+            elif rec_id == 0x0006 and len(payload) >= 20:  # FORMULA
+                r, c = struct.unpack_from("<HH", payload, 0)
+                res_bytes = payload[6:14]
+                if res_bytes[6] == 0xFF and res_bytes[7] == 0xFF:
+                    if res_bytes[0] == 0x00:
+                        last_formula_coord = (r, c)  # string value follows in STRING record
+                    elif res_bytes[0] == 0x01:
+                        cells[(r, c)] = "是" if res_bytes[2] else "否"
+                        last_formula_coord = None
+                    else:
+                        last_formula_coord = None
+                else:
+                    num = struct.unpack("<d", res_bytes)[0]
+                    cells[(r, c)] = _clean_cell_text(num)
+                    last_formula_coord = None
+                max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
+            elif rec_id == 0x0207 and last_formula_coord is not None:  # STRING (cached formula text)
+                val, _, _ = _read_biff8_unicode_str([payload], 0, 0, char_count_bytes=2)
+                cells[last_formula_coord] = _clean_cell_text(val)
+                last_formula_coord = None
+            elif rec_id == 0x00E5 and len(payload) >= 10:  # MERGEDCELLS
+                cnt = struct.unpack_from("<H", payload, 0)[0]
+                for m_i in range(cnt):
+                    m_off = 2 + m_i * 8
+                    if m_off + 8 > len(payload):
+                        break
+                    r1, r2, c1, c2 = struct.unpack_from("<HHHH", payload, m_off)
+                    merged.append((r1, r2, c1, c2))
+            else:
+                if rec_id != 0x003C:
+                    last_formula_coord = None
+
+        if max_r == 0 or max_c == 0:
+            continue
+        cap_r, cap_c = min(max_r, 400), min(max_c, 40)
+        grid = [[cells.get((r, c), "") for c in range(cap_c)] for r in range(cap_r)]
+        merged_labels: list[str] = []
+        for r1, r2, c1, c2 in merged:
+            merged_labels.append(f"R{r1+1}C{c1+1}:R{r2+1}C{c2+1}")
+            if r1 < cap_r and c1 < cap_c:
+                top_val = grid[r1][c1]
+                if top_val:
+                    for rr in range(r1, min(r2 + 1, cap_r)):
+                        for cc in range(c1, min(c2 + 1, cap_c)):
+                            if not grid[rr][cc]:
+                                grid[rr][cc] = top_val
+
+        sheet_model = _build_sheet_model(s_name, grid, merged_labels)
+        if sheet_model is not None:
+            sheets.append(sheet_model)
+
+    return sheets
+
+
+def is_likely_spreadsheet_bytes(raw_bytes: bytes, filename: str = "") -> bool:
+    """Quickly determine if a binary blob (e.g. from word/embeddings/) is an Excel spreadsheet."""
+    ext = Path(filename).suffix.lower()
+    if ext in (".xlsx", ".xlsm", ".xls", ".csv"):
+        return True
+    if raw_bytes.startswith(ZIP_MAGIC):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                names = set(zf.namelist())
+                return "xl/workbook.xml" in names or any(n.startswith("xl/worksheets/") for n in names)
+        except Exception:
+            return False
+    if raw_bytes.startswith(OLE2_MAGIC):
+        streams = _extract_ole2_streams(raw_bytes)
+        if "Workbook" in streams or "Book" in streams:
+            return True
+        if "Package" in streams and is_likely_spreadsheet_bytes(streams["Package"], "package.xlsx"):
+            return True
+        if "\x01Ole10Native" in streams:
+            unwrapped = _unwrap_ole10_native(streams["\x01Ole10Native"])
+            if unwrapped:
+                uname, upayload = unwrapped
+                return is_likely_spreadsheet_bytes(upayload, uname)
+    return False
+
+
+def parse_excel_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    attachment_id: str = "xls_0001",
+    source_key: str = "",
+    section_id: str = "",
+    breadcrumb: str = "",
+    page_hint: str = "",
+    context_text: str = "",
+) -> EmbeddedSpreadsheet:
+    """Parse raw bytes of .xlsx, .xlsm, .xls, .csv, or OLE2 .bin into an EmbeddedSpreadsheet."""
+    ext = Path(filename).suffix.lower() or ".xlsx"
+    resolved_name = Path(filename).name or f"{attachment_id}{ext}"
+    sheets: list[EmbeddedSpreadsheetSheet] = []
+    parse_error = ""
+
+    try:
+        if raw_bytes.startswith(ZIP_MAGIC) and ext != ".csv":
+            # Verify it is an OOXML Excel package before loading with openpyxl
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                names = set(zf.namelist())
+                if "xl/workbook.xml" not in names and not any(
+                    n.startswith("xl/worksheets/") for n in names
+                ):
+                    raise ValueError("ZIP 附件并非 Excel 工作簿")
+            sheets = _parse_xlsx_bytes(raw_bytes)
+            if ext == ".bin":
+                ext = ".xlsx"
+        elif raw_bytes.startswith(OLE2_MAGIC):
+            streams = _extract_ole2_streams(raw_bytes)
+            if "Package" in streams and streams["Package"].startswith(ZIP_MAGIC):
+                sheets = _parse_xlsx_bytes(streams["Package"])
+                ext = ".xlsx"
+            elif "\x01Ole10Native" in streams:
+                unwrapped = _unwrap_ole10_native(streams["\x01Ole10Native"])
+                if not unwrapped:
+                    raise ValueError("未能从 OLE10Native 容器解包内嵌文件")
+                inner_name, inner_payload = unwrapped
+                if inner_name and not inner_name.startswith("embedded."):
+                    resolved_name = inner_name
+                inner_ext = Path(resolved_name).suffix.lower()
+                if inner_payload.startswith(ZIP_MAGIC):
+                    sheets = _parse_xlsx_bytes(inner_payload)
+                    ext = inner_ext if inner_ext in (".xlsx", ".xlsm") else ".xlsx"
+                elif inner_payload.startswith(OLE2_MAGIC):
+                    inner_streams = _extract_ole2_streams(inner_payload)
+                    wb_data = inner_streams.get("Workbook") or inner_streams.get("Book")
+                    if not wb_data:
+                        raise ValueError("OLE 内嵌文件不包含 Excel Workbook 流")
+                    sheets = _parse_xls_biff8(wb_data)
+                    ext = ".xls"
+                elif inner_ext == ".csv":
+                    sheets = _parse_csv_bytes(inner_payload, Path(resolved_name).stem or "Sheet1")
+                    ext = ".csv"
+                else:
+                    raise ValueError(f"OLE 内嵌对象不是受支持的 Excel 文件: {resolved_name}")
+            elif "Workbook" in streams or "Book" in streams:
+                wb_data = streams.get("Workbook") or streams.get("Book") or b""
+                sheets = _parse_xls_biff8(wb_data)
+                ext = ".xls"
+            else:
+                raise ValueError("OLE2 附件不含 Excel 工作簿流")
+        elif ext == ".csv":
+            sheets = _parse_csv_bytes(raw_bytes, Path(resolved_name).stem or "Sheet1")
+        else:
+            raise ValueError(f"不支持的电子表格格式: {ext}")
+    except Exception as exc:
+        parse_error = str(exc)[:220]
+
+    return EmbeddedSpreadsheet(
+        attachment_id=attachment_id,
+        filename=resolved_name,
+        source_key=source_key,
+        file_ext=ext,
+        section_id=section_id,
+        breadcrumb=breadcrumb,
+        page_hint=page_hint,
+        context_text=context_text[:160],
+        sheets=sheets,
+        parse_error=parse_error,
+    )
+
+
+def parse_excel_file(
+    file_path: str | Path,
+    attachment_id: str = "xls_0001",
+) -> EmbeddedSpreadsheet:
+    path = Path(file_path)
+    return parse_excel_bytes(
+        raw_bytes=path.read_bytes(),
+        filename=path.name,
+        attachment_id=attachment_id,
+        source_key=str(path.resolve()),
+    )

@@ -28,12 +28,13 @@ from backend.db import (
     upsert_checklist_item,
 )
 from backend.llm.gateway import EVENT_BUS
+from backend.parsers.excel_parser import parse_excel_file
 from backend.parsers.indexer import (
     extract_media_jpeg,
     parse_and_cache_document,
 )
 from backend.parsers.models import DocumentAST
-from backend.schemas import DocumentSummary
+from backend.schemas import DocumentSummary, ScoringDocSummary
 
 router = APIRouter(prefix="/api", tags=["projects"])
 
@@ -43,7 +44,7 @@ class CreateProjectReq(BaseModel):
 
 
 class MountLocalDocReq(BaseModel):
-    doc_role: Literal["tender", "response"]
+    doc_role: Literal["tender", "response", "scoring"]
     filename: str
 
 
@@ -64,10 +65,50 @@ def _to_doc_summary(ast: DocumentAST) -> DocumentSummary:
         total_chars=ast.total_chars,
         total_tables=ast.total_tables,
         total_images=ast.total_images,
+        total_embedded_spreadsheets=ast.total_embedded_spreadsheets,
+        embedded_spreadsheet_names=[x.filename for x in ast.embedded_spreadsheets],
         detected_lots=ast.detected_lots,
         metadata=meta,
         deterministic_count=len(ast.deterministic_findings),
     )
+
+
+async def _finalize_scoring_doc(project_id: str, file_path: Path, orig_name: str | None = None) -> dict[str, Any]:
+    proj = get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    doc_id = f"{project_id}_scoring_{uuid.uuid4().hex[:6]}"
+    parsed = await asyncio.to_thread(parse_excel_file, file_path, doc_id)
+    if not parsed.sheets:
+        err = parsed.parse_error or "未检测到有效工作表数据"
+        raise HTTPException(status_code=400, detail=f"评分表解析失败：{err}")
+
+    display_name = orig_name or file_path.name
+    summary = ScoringDocSummary(
+        doc_id=doc_id,
+        filename=display_name,
+        file_ext=parsed.file_ext,
+        file_size_bytes=file_path.stat().st_size,
+        sheet_names=[sh.sheet_name for sh in parsed.sheets],
+        total_sheets=len(parsed.sheets),
+        total_rows=sum(sh.row_count for sh in parsed.sheets),
+        metadata={"source_path": str(file_path.resolve())},
+    )
+    update_project_fields(project_id, scoring_doc_json=summary.model_dump_json())
+    await EVENT_BUS.emit(project_id, "doc_mounted", {"doc_role": "scoring", "summary": summary.model_dump()})
+
+    if proj.checklist or proj.scoring_plan:
+        sheets_str = "、".join(summary.sheet_names[:4])
+        msg = append_message(
+            project_id,
+            "assistant",
+            f"已挂载独立评分表 `{display_name}`（`{summary.total_sheets}` 页：{sheets_str}），可点击「重新规划」按该评分表重建评分体系。",
+            msg_type="text",
+        )
+        await EVENT_BUS.emit(project_id, "chat_message", msg.model_dump())
+
+    return {"project": get_project(project_id).model_dump()}  # type: ignore[union-attr]
 
 
 async def _finalize_mounted_doc(project_id: str, doc_role: str, file_path: Path) -> dict[str, Any]:
@@ -160,13 +201,24 @@ async def list_workspace_samples() -> dict[str, Any]:
     except OSError:
         return {"samples": []}
     for p in entries:
-        if p.is_file() and p.suffix.lower() in (".docx", ".pdf") and not p.name.startswith("~$"):
+        if not p.is_file() or p.name.startswith("~$"):
+            continue
+        ext = p.suffix.lower()
+        if ext in (".docx", ".pdf"):
             guessed_role = "response" if ("响应" in p.name or "投标" in p.name) else "tender"
             samples.append(
                 {
                     "filename": p.name,
                     "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
                     "guessed_role": guessed_role,
+                }
+            )
+        elif ext in (".xlsx", ".xlsm", ".xls", ".csv"):
+            samples.append(
+                {
+                    "filename": p.name,
+                    "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                    "guessed_role": "scoring",
                 }
             )
     return {"samples": samples}
@@ -233,9 +285,50 @@ async def api_upload_document(
 @router.post("/projects/{project_id}/documents/mount-local")
 async def api_mount_local_sample(project_id: str, req: MountLocalDocReq) -> dict[str, Any]:
     target = (BASE_DIR / req.filename).resolve()
-    if target.parent != BASE_DIR.resolve() or not target.exists() or target.suffix.lower() not in (".docx", ".pdf"):
-        raise HTTPException(status_code=404, detail="未在工作区根目录找到指定标书文件")
+    allowed_exts = (".xlsx", ".xlsm", ".xls", ".csv") if req.doc_role == "scoring" else (".docx", ".pdf")
+    if target.parent != BASE_DIR.resolve() or not target.exists() or target.suffix.lower() not in allowed_exts:
+        raise HTTPException(status_code=404, detail="未在工作区根目录找到指定文件")
+    if req.doc_role == "scoring":
+        return await _finalize_scoring_doc(project_id, target, orig_name=target.name)
     return await _finalize_mounted_doc(project_id, req.doc_role, target)
+
+
+@router.post("/projects/{project_id}/scoring-table/upload")
+async def api_upload_scoring_table(
+    project_id: str,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="项目不存在")
+    orig_name = file.filename or "scoring_table.xlsx"
+    ext = Path(orig_name).suffix.lower()
+    if ext not in (".xlsx", ".xlsm", ".xls", ".csv"):
+        raise HTTPException(status_code=400, detail="评分表仅支持 .xlsx / .xlsm / .xls / .csv 格式")
+
+    ensure_data_dirs()
+    proj_dir = UPLOADS_DIR / project_id
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = orig_name.replace("/", "_").replace("\\", "_")
+    dest_path = proj_dir / f"scoring_{safe_name}"
+
+    with dest_path.open("wb") as out_f:
+        while True:
+            chunk = await file.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+
+    return await _finalize_scoring_doc(project_id, dest_path, orig_name=orig_name)
+
+
+@router.delete("/projects/{project_id}/scoring-table")
+async def api_delete_scoring_table(project_id: str) -> dict[str, Any]:
+    proj = get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    update_project_fields(project_id, scoring_doc_json=None)
+    await EVENT_BUS.emit(project_id, "doc_mounted", {"doc_role": "scoring", "summary": None})
+    return {"project": get_project(project_id).model_dump()}  # type: ignore[union-attr]
 
 
 @router.patch("/projects/{project_id}/checklist/{item_id}")
@@ -250,13 +343,14 @@ async def api_toggle_checklist_item(project_id: str, item_id: str, req: ToggleIt
     target_item.enabled = req.enabled
     upsert_checklist_item(project_id, target_item)
     enabled_cnt = sum(1 for it in proj.checklist if it.enabled)
+    scoring_cnt = sum(1 for c in (proj.scoring_plan.criteria if proj.scoring_plan else []) if c.enabled)
     resp_ast = await asyncio.to_thread(_load_response_ast_if_cached, proj)
     est_tok, est_cost, est_sec = await asyncio.to_thread(
-        _estimate_plan_metrics, proj.checklist, resp_ast
+        _estimate_plan_metrics, proj.checklist, resp_ast, proj.scoring_plan
     )
     await EVENT_BUS.sync_and_broadcast_telemetry(
         project_id,
-        total_items=enabled_cnt,
+        total_items=enabled_cnt + scoring_cnt,
         estimated_plan_tokens=est_tok,
         estimated_plan_cost=est_cost,
         estimated_plan_seconds=est_sec,
@@ -304,6 +398,8 @@ async def api_get_section_detail(project_id: str, section_id: str) -> dict[str, 
 
     all_imgs = list(dict.fromkeys(sec.media_ids + [mid for t in sec.tables for mid in t.media_ids]))
     sec_dets = [d.model_dump() for d in ast.deterministic_findings if d.section_id == section_id]
+    xls_by_id = {x.attachment_id: x for x in ast.embedded_spreadsheets}
+    sec_xls = [xls_by_id[xid].model_dump() for xid in sec.embedded_spreadsheets if xid in xls_by_id]
     return {
         "section": {
             "section_id": sec.section_id,
@@ -313,6 +409,7 @@ async def api_get_section_detail(project_id: str, section_id: str) -> dict[str, 
             "page_label": sec.page_label,
             "paragraphs": sec.paragraphs,
             "tables": [t.model_dump() for t in sec.tables],
+            "embedded_spreadsheets": sec_xls,
             "media_ids": all_imgs,
             "deterministic_findings": sec_dets,
         }

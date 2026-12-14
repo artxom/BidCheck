@@ -1,0 +1,1038 @@
+"""Comprehensive tests for embedded Excel extraction (OOXML/OLE2/BIFF8/CSV), template format comparison,
+3-tier scoring table acquisition, divided multi-agent scoring math, exports, and SQLite migration."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import sqlite3
+import struct
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import docx
+import pytest
+from httpx import ASGITransport, AsyncClient
+from openpyxl import Workbook, load_workbook
+
+_TEST_TMP_DIR = tempfile.mkdtemp(prefix="bidguard_v8_test_")
+os.environ.setdefault("BIDGUARD_DATA_DIR", _TEST_TMP_DIR)
+
+from backend.agents.scoring_engine import (  # noqa: E402
+    aggregate_scoring_summary,
+    build_scoring_plan,
+    extract_tender_scoring_candidates,
+)
+from backend.config import FRONTEND_DIST_DIR  # noqa: E402
+from backend.db import get_conn, init_db  # noqa: E402
+from backend.main import app  # noqa: E402
+from backend.parsers.excel_parser import (  # noqa: E402
+    is_likely_spreadsheet_bytes,
+    parse_excel_bytes,
+)
+from backend.parsers.indexer import (  # noqa: E402
+    SectionRetriever,
+    build_tender_digest,
+    parse_and_cache_document,
+)
+from backend.parsers.template_comparator import compare_embedded_excel_formats  # noqa: E402
+from backend.schemas import (  # noqa: E402
+    OverallScoringDimension,
+    ScoringCriterionItem,
+    ScoringPlan,
+)
+
+
+def _make_xlsx_bytes(sheets_spec: dict[str, list[list[Any]]], pct_cells: dict[tuple[str, int, int], bool] | None = None, merged: dict[str, list[str]] | None = None) -> bytes:
+    wb = Workbook()
+    first = True
+    for sname, rows in sheets_spec.items():
+        ws = wb.active if first else wb.create_sheet(title=sname)
+        assert ws is not None
+        ws.title = sname
+        first = False
+        for r_idx, r in enumerate(rows, start=1):
+            for c_idx, val in enumerate(r, start=1):
+                cell = ws.cell(row=r_idx, column=c_idx, value=val)
+                if pct_cells and pct_cells.get((sname, r_idx, c_idx)):
+                    cell.number_format = "0%"
+        for mref in (merged or {}).get(sname, []):
+            ws.merge_cells(mref)
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def _build_minimal_ole2_cfb(streams: dict[str, bytes]) -> bytes:
+    """Build a valid spec-compliant 512-byte-sector OLE2 Compound File containing the given streams."""
+    sec_size = 512
+    ENDOFCHAIN = 0xFFFFFFFE
+    FREESECT = 0xFFFFFFFF
+    FATSECT = 0xFFFFFFFD
+
+    # Pad each stream to a multiple of 512 bytes (all stored in regular FAT sectors via mini_cutoff=0)
+    stream_entries: list[tuple[str, bytes, int, list[int]]] = []
+    # Sector 0 = FAT, Sector 1 = Directory, Sector 2+ = stream data
+    next_sec = 2
+    data_sectors: list[bytes] = []
+
+    for name, payload in streams.items():
+        if not payload:
+            stream_entries.append((name, b"", 0, []))
+            continue
+        chunks = [payload[i : i + sec_size] for i in range(0, len(payload), sec_size)]
+        sids: list[int] = []
+        for ch in chunks:
+            sids.append(next_sec)
+            data_sectors.append(ch.ljust(sec_size, b"\x00"))
+            next_sec += 1
+        stream_entries.append((name, payload, len(payload), sids))
+
+    # Build FAT (128 entries in sector 0)
+    assert next_sec <= 128, "Test helper supports up to 128 sectors"
+    fat = [FREESECT] * 128
+    fat[0] = FATSECT
+    fat[1] = ENDOFCHAIN  # Directory sector
+    for _name, _payload, _sz, sids in stream_entries:
+        for i, sid in enumerate(sids):
+            fat[sid] = sids[i + 1] if i + 1 < len(sids) else ENDOFCHAIN
+    fat_sec = struct.pack("<128I", *fat)
+
+    # Build Directory sector (4 x 128-byte entries: Root + up to 3 streams)
+    def _dir_entry(name: str, obj_type: int, start_sec: int, size: int, child: int = 0xFFFFFFFF, left: int = 0xFFFFFFFF, right: int = 0xFFFFFFFF) -> bytes:
+        enc = (name + "\x00").encode("utf-16le")
+        buf = bytearray(128)
+        buf[: len(enc)] = enc[:64]
+        struct.pack_into("<H", buf, 64, min(64, len(enc)))
+        buf[66] = obj_type
+        buf[67] = 1  # black node
+        struct.pack_into("<III", buf, 68, left, right, child)
+        struct.pack_into("<I", buf, 116, start_sec)
+        struct.pack_into("<Q", buf, 120, size)
+        return bytes(buf)
+
+    dir_entries = [
+        _dir_entry("Root Entry", 5, ENDOFCHAIN, 0, child=1 if stream_entries else 0xFFFFFFFF)
+    ]
+    for idx, (name, _payload, sz, sids) in enumerate(stream_entries, start=1):
+        right_sib = idx + 1 if idx < len(stream_entries) else 0xFFFFFFFF
+        dir_entries.append(_dir_entry(name, 2, sids[0] if sids else ENDOFCHAIN, sz, right=right_sib))
+    dir_sec = b"".join(dir_entries).ljust(sec_size, b"\x00")
+
+    # Build 512-byte Header
+    hdr = bytearray(sec_size)
+    hdr[:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<H", hdr, 24, 0x003E)  # minor version
+    struct.pack_into("<H", hdr, 26, 0x0003)  # major version v3
+    struct.pack_into("<H", hdr, 28, 0xFFFE)  # little endian
+    struct.pack_into("<H", hdr, 30, 9)       # sector shift = 512
+    struct.pack_into("<H", hdr, 32, 6)       # mini sector shift = 64
+    struct.pack_into("<I", hdr, 44, 1)       # 1 FAT sector
+    struct.pack_into("<I", hdr, 48, 1)       # first dir sector = 1
+    struct.pack_into("<I", hdr, 56, 0)       # mini cutoff = 0 (all regular FAT)
+    struct.pack_into("<I", hdr, 60, ENDOFCHAIN)  # no MiniFAT
+    struct.pack_into("<I", hdr, 68, ENDOFCHAIN)  # no DIFAT chain
+    difat = [0] + [FREESECT] * 108
+    struct.pack_into("<109I", hdr, 76, *difat)
+
+    return bytes(hdr) + fat_sec + dir_sec + b"".join(data_sectors)
+
+
+def _build_ole10_native_stream(filename: str, payload: bytes) -> bytes:
+    label = filename.encode("utf-8") + b"\x00"
+    orig_path = (f"C:\\temp\\{filename}").encode("utf-8") + b"\x00"
+    temp_path = b"C:\\temp\\tmp.xlsx\x00"
+    body = (
+        struct.pack("<H", 2)
+        + label
+        + orig_path
+        + struct.pack("<I", 0)
+        + struct.pack("<I", len(temp_path))
+        + temp_path
+        + struct.pack("<I", len(payload))
+        + payload
+    )
+    return struct.pack("<I", len(body)) + body
+
+
+def _build_minimal_biff8_xls() -> bytes:
+    """Build a valid minimal Excel 97-2003 BIFF8 .xls OLE2 file with Chinese text & numbers."""
+    def _rec(rec_id: int, payload: bytes) -> bytes:
+        return struct.pack("<HH", rec_id, len(payload)) + payload
+
+    def _u16_str(s: str, count_bytes: int = 2) -> bytes:
+        raw = s.encode("utf-16le")
+        prefix = struct.pack("<B", len(s)) if count_bytes == 1 else struct.pack("<H", len(s))
+        return prefix + b"\x01" + raw
+
+    strings = ["序号", "分项名称", "单价", "核心软件", "合计"]
+    sst_body = struct.pack("<II", len(strings), len(strings)) + b"".join(_u16_str(s, 2) for s in strings)
+
+    bof_globals = _rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0005, 0, 0) + b"\x00" * 8)
+    sst_rec = _rec(0x00FC, sst_body)
+    eof_rec = _rec(0x000A, b"")
+
+    sheet_name_enc = _u16_str("报价明细", 1)
+    # Placeholder BOUNDSHEET to compute exact offset of worksheet BOF
+    bs_len = 4 + 6 + len(sheet_name_enc)
+    ws_offset = len(bof_globals) + bs_len + len(sst_rec) + len(eof_rec)
+    bs_rec = _rec(0x0085, struct.pack("<IBB", ws_offset, 0, 0) + sheet_name_enc)
+
+    ws_records = b"".join(
+        [
+            _rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0010, 0, 0) + b"\x00" * 8),
+            # Row 0 headers: 序号, 分项名称, 单价
+            _rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0)),
+            _rec(0x00FD, struct.pack("<HHHI", 0, 1, 0, 1)),
+            _rec(0x00FD, struct.pack("<HHHI", 0, 2, 0, 2)),
+            # Row 1: 1, 核心软件, 128000.5
+            _rec(0x027E, struct.pack("<HHHI", 1, 0, 0, (1 << 2) | 0x02)),
+            _rec(0x00FD, struct.pack("<HHHI", 1, 1, 0, 3)),
+            _rec(0x0203, struct.pack("<HHHd", 1, 2, 0, 128000.5)),
+            # Row 2: 合计, "", 128000.5
+            _rec(0x00FD, struct.pack("<HHHI", 2, 0, 0, 4)),
+            _rec(0x0203, struct.pack("<HHHd", 2, 2, 0, 128000.5)),
+            eof_rec,
+        ]
+    )
+    wb_stream = bof_globals + bs_rec + sst_rec + eof_rec + ws_records
+    return _build_minimal_ole2_cfb({"Workbook": wb_stream})
+
+
+def _inject_embedded_file_into_docx(
+    docx_path: Path,
+    embed_zip_path: str,
+    embed_bytes: bytes,
+    anchor_paragraph_substring: str,
+    rel_type: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package",
+) -> None:
+    """Inject an embedded Excel file & <w:object><o:OLEObject r:id='...'/></w:object> into an existing .docx."""
+    rid = "rIdEmb99"
+    with zipfile.ZipFile(docx_path, "r") as zin:
+        entries = {name: zin.read(name) for name in zin.namelist()}
+
+    # Add relationship in word/_rels/document.xml.rels
+    rels_xml = entries["word/_rels/document.xml.rels"].decode("utf-8")
+    rel_target = embed_zip_path.removeprefix("word/")
+    rel_tag = f'<Relationship Id="{rid}" Type="{rel_type}" Target="{rel_target}"/>'
+    rels_xml = rels_xml.replace("</Relationships>", f"{rel_tag}</Relationships>")
+    entries["word/_rels/document.xml.rels"] = rels_xml.encode("utf-8")
+
+    # Insert <w:object><o:OLEObject r:id="rIdEmb99" ProgID="Excel.Sheet.12"/></w:object> inside anchored paragraph
+    doc_xml = entries["word/document.xml"].decode("utf-8")
+    ole_run = (
+        '<w:r><w:object>'
+        f'<o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" '
+        f'Type="Embed" ProgID="Excel.Sheet.12" r:id="{rid}"/>'
+        '</w:object></w:r>'
+    )
+    idx = doc_xml.find(anchor_paragraph_substring)
+    assert idx != -1, f"Anchor substring not found: {anchor_paragraph_substring}"
+    p_end = doc_xml.find("</w:p>", idx)
+    assert p_end != -1
+    doc_xml = doc_xml[:p_end] + ole_run + doc_xml[p_end:]
+    entries["word/document.xml"] = doc_xml.encode("utf-8")
+    entries[embed_zip_path] = embed_bytes
+
+    with zipfile.ZipFile(docx_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for name, content in entries.items():
+            zout.writestr(name, content)
+
+
+def test_embedded_excel_extraction_xlsx_ole2_package_ole10native_and_biff8(tmp_path: Path) -> None:
+    # 1. Standard .xlsx with merged title banner and percentage formatting
+    xlsx_bytes = _make_xlsx_bytes(
+        {
+            "分项报价表": [
+                ["附件1：XX项目分项报价表模板", "", "", "", ""],
+                ["序号", "分项名称", "数量", "单价(元)", "合价(元)"],
+                [1, "平台建设费", 1, "", ""],
+                [2, "维保服务费", 1, "", ""],
+                ["合计", "", "", "", ""],
+            ],
+            "权重说明": [
+                ["维度", "权重"],
+                ["技术评分", 0.5],
+                ["报价评分", 0.3],
+            ],
+        },
+        pct_cells={("权重说明", 2, 2): True, ("权重说明", 3, 2): True},
+        merged={"分项报价表": ["A1:E1"]},
+    )
+
+    parsed_xlsx = parse_excel_bytes(xlsx_bytes, "报价表模板.xlsx", "xls_1")
+    assert not parsed_xlsx.parse_error
+    assert len(parsed_xlsx.sheets) == 2
+    sh0 = parsed_xlsx.sheets[0]
+    assert sh0.sheet_name == "分项报价表"
+    assert sh0.header_row_idx == 1  # Skipped merged title row!
+    assert sh0.headers == ["序号", "分项名称", "数量", "单价(元)", "合价(元)"]
+    sh1 = parsed_xlsx.sheets[1]
+    assert sh1.rows[1][1] == "50%"
+    assert sh1.rows[2][1] == "30%"
+
+    # 2. OLE2 CFB wrapping `Package` stream (.bin containing .xlsx)
+    ole_pkg = _build_minimal_ole2_cfb({"Package": xlsx_bytes})
+    assert is_likely_spreadsheet_bytes(ole_pkg, "oleObject1.bin")
+    parsed_pkg = parse_excel_bytes(ole_pkg, "oleObject1.bin", "xls_2")
+    assert not parsed_pkg.parse_error
+    assert parsed_pkg.file_ext == ".xlsx"
+    assert parsed_pkg.sheets[0].headers == ["序号", "分项名称", "数量", "单价(元)", "合价(元)"]
+
+    # 3. OLE2 CFB wrapping `\x01Ole10Native` stream (Word "Insert Object -> From File")
+    ole_native = _build_minimal_ole2_cfb(
+        {"\x01Ole10Native": _build_ole10_native_stream("分项报价模板.xlsx", xlsx_bytes)}
+    )
+    assert is_likely_spreadsheet_bytes(ole_native, "oleObject2.bin")
+    parsed_nat = parse_excel_bytes(ole_native, "oleObject2.bin", "xls_3")
+    assert not parsed_nat.parse_error
+    assert parsed_nat.filename == "分项报价模板.xlsx"
+    assert len(parsed_nat.sheets) == 2
+
+    # 4. Legacy Excel 97-2003 BIFF8 .xls
+    biff8_bytes = _build_minimal_biff8_xls()
+    assert is_likely_spreadsheet_bytes(biff8_bytes, "legacy_quote.xls")
+    parsed_xls = parse_excel_bytes(biff8_bytes, "legacy_quote.xls", "xls_4")
+    assert not parsed_xls.parse_error
+    assert parsed_xls.file_ext == ".xls"
+    assert len(parsed_xls.sheets) == 1
+    assert parsed_xls.sheets[0].sheet_name == "报价明细"
+    assert parsed_xls.sheets[0].headers == ["序号", "分项名称", "单价"]
+    assert parsed_xls.sheets[0].rows[1] == ["1", "核心软件", "128000.5"]
+
+    # 5. GB18030 CSV & graceful corrupt bytes handling
+    csv_bytes = "序号,指标名称,分值\n1,系统架构,20\n".encode("gb18030")
+    parsed_csv = parse_excel_bytes(csv_bytes, "scores.csv", "xls_5")
+    assert not parsed_csv.parse_error
+    assert parsed_csv.sheets[0].rows[1] == ["1", "系统架构", "20"]
+
+    parsed_bad = parse_excel_bytes(b"not an excel file at all", "broken.xlsx", "xls_6")
+    assert parsed_bad.parse_error and not parsed_bad.sheets
+
+    # 6. End-to-end extraction from a .docx with embedded Excel anchored inside Section 2
+    tender_docx = tmp_path / "tender_with_excel.docx"
+    d = docx.Document()
+    d.add_heading("第一章 项目概述", level=1)
+    d.add_paragraph("采购项目名称：智慧风控平台升级项目")
+    d.add_heading("第二章 投标报价格式要求", level=1)
+    d.add_paragraph("请严格按照下方内嵌报价表模板填写报价明细：")
+    d.save(tender_docx)
+    _inject_embedded_file_into_docx(
+        tender_docx,
+        "word/embeddings/oleObject1.bin",
+        ole_native,
+        "请严格按照下方内嵌报价表模板填写报价明细",
+        rel_type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject",
+    )
+
+    ast = parse_and_cache_document(tender_docx, "tender", "ut_v8_emb_tender", force_reparse=True)
+    assert ast.total_embedded_spreadsheets == 1
+    assert ast.embedded_spreadsheets[0].filename == "分项报价模板.xlsx"
+    assert "第二章" in ast.embedded_spreadsheets[0].breadcrumb
+    sec2 = next(s for s in ast.sections if "第二章" in s.title)
+    assert ast.embedded_spreadsheets[0].attachment_id in sec2.embedded_spreadsheets
+
+    # Verify retriever & tender digest include embedded Excel content
+    retriever = SectionRetriever(ast)
+    hits = retriever.search("平台建设费 分项报价模板", ["报价表", "平台建设费"], top_k=3)
+    assert any(h.section_id == sec2.section_id for h in hits)
+    digest = build_tender_digest(ast)
+    assert "内嵌Excel附件 分项报价模板.xlsx" in digest
+    assert "平台建设费" in digest
+
+
+def test_template_format_consistency_comparison_edge_cases(tmp_path: Path) -> None:
+    # Tender with embedded Excel containing 1 quote template sheet + 1 scoring rubric sheet (should NOT trigger missing template!)
+    tpl_xlsx = _make_xlsx_bytes(
+        {
+            "分项报价表": [
+                ["序号", "分项名称", "数量", "单价(元)", "合价(元)"],
+                [1, "平台建设费", "", "", ""],
+                [2, "维保服务费", "", "", ""],
+                ["合计", "", "", "", ""],
+            ],
+            "评分标准表": [
+                ["一级指标", "二级指标", "分值", "评分标准"],
+                ["技术", "架构设计", 20, "完整合理得20分"],
+            ],
+        }
+    )
+    tender_path = tmp_path / "tpl_tender.docx"
+    td = docx.Document()
+    td.add_heading("第四章 报价格式", level=1)
+    td.add_paragraph("请按附件报价表模板填写。")
+    td.save(tender_path)
+    _inject_embedded_file_into_docx(tender_path, "word/embeddings/报价表模板.xlsx", tpl_xlsx, "请按附件报价表模板填写")
+    tender_ast = parse_and_cache_document(tender_path, "tender", "ut_cmp_tender", force_reparse=True)
+
+    # Case A: Fully consistent Word table (fullwidth parens + summary row blanks allowed!)
+    resp_ok_path = tmp_path / "resp_ok.docx"
+    rd = docx.Document()
+    rd.add_heading("一、分项报价表", level=1)
+    t = rd.add_table(rows=4, cols=5)
+    for ci, h in enumerate(["序号", "分项名称", "数量", "单价（元）", "合价（元）"]):
+        t.cell(0, ci).text = h
+    for ri, row_vals in enumerate(
+        [
+            ["1", "平台建设费", "1", "500000", "500000"],
+            ["2", "维保服务费", "1", "100000", "100000"],
+            ["合计", "", "", "", "600000"],
+        ],
+        start=1,
+    ):
+        for ci, v in enumerate(row_vals):
+            t.cell(ri, ci).text = v
+    rd.save(resp_ok_path)
+    resp_ok_ast = parse_and_cache_document(resp_ok_path, "response", "ut_cmp_resp_ok", tender_ast, force_reparse=True)
+    comps_ok, findings_ok = compare_embedded_excel_formats(tender_ast, resp_ok_ast)
+    assert len(comps_ok) == 1  # Scoring rubric sheet properly ignored!
+    assert comps_ok[0].status == "consistent"
+    assert comps_ok[0].diffs == []
+    assert findings_ok == []
+
+    # Case B: Inconsistent Word table (missing "数量", extra "折扣", reordered columns, placeholder "待补充")
+    resp_bad_path = tmp_path / "resp_bad.docx"
+    rb = docx.Document()
+    rb.add_heading("一、分项报价表", level=1)
+    tb = rb.add_table(rows=3, cols=5)
+    for ci, h in enumerate(["序号", "分项名称", "合价(元)", "单价(元)", "折扣"]):
+        tb.cell(0, ci).text = h
+    for ri, row_vals in enumerate(
+        [
+            ["1", "平台建设费", "待补充", "500000", "无"],
+            ["合计", "", "500000", "", ""],
+        ],
+        start=1,
+    ):
+        for ci, v in enumerate(row_vals):
+            tb.cell(ri, ci).text = v
+    rb.save(resp_bad_path)
+    resp_bad_ast = parse_and_cache_document(resp_bad_path, "response", "ut_cmp_resp_bad", tender_ast, force_reparse=True)
+    assert len(resp_bad_ast.template_comparisons) == 1
+    bad_comp = resp_bad_ast.template_comparisons[0]
+    assert bad_comp.status == "inconsistent"
+    diff_types = {df.diff_type for df in bad_comp.diffs}
+    assert "missing_columns" in diff_types
+    assert "extra_columns" in diff_types
+    assert "column_order_mismatch" in diff_types
+    assert "missing_template_rows" in diff_types  # Missing "维保服务费"
+    assert "placeholder_detected" in diff_types
+    assert any(f.rule_type == "template_format_mismatch" and f.severity == "fatal" for f in resp_bad_ast.deterministic_findings)
+
+    # Case C: Consistent via embedded Excel inside Response .docx
+    resp_xls_bytes = _make_xlsx_bytes(
+        {
+            "分项报价表": [
+                ["序号", "分项名称", "数量", "单价(元)", "合价(元)"],
+                [1, "平台建设费", 1, 500000, 500000],
+                [2, "维保服务费", 1, 100000, 100000],
+                ["合计", "", "", "", 600000],
+            ]
+        }
+    )
+    resp_emb_path = tmp_path / "resp_emb.docx"
+    re_doc = docx.Document()
+    re_doc.add_heading("一、分项报价表", level=1)
+    re_doc.add_paragraph("详见内嵌报价文件：")
+    re_doc.save(resp_emb_path)
+    _inject_embedded_file_into_docx(resp_emb_path, "word/embeddings/我方报价表.xlsx", resp_xls_bytes, "详见内嵌报价文件")
+    resp_emb_ast = parse_and_cache_document(resp_emb_path, "response", "ut_cmp_resp_emb", tender_ast, force_reparse=True)
+    assert len(resp_emb_ast.template_comparisons) == 1
+    assert resp_emb_ast.template_comparisons[0].match_source == "embedded_excel"
+    assert resp_emb_ast.template_comparisons[0].status == "consistent"
+
+    # Case D: Missing template — generic-header table ["序号", "公司名称", "备注"] must NOT false-match!
+    resp_miss_path = tmp_path / "resp_miss.docx"
+    rm = docx.Document()
+    rm.add_heading("一、企业基本信息", level=1)
+    tm = rm.add_table(rows=2, cols=3)
+    for ci, h in enumerate(["序号", "公司名称", "备注"]):
+        tm.cell(0, ci).text = h
+    tm.cell(1, 0).text = "1"
+    tm.cell(1, 1).text = "测试科技公司"
+    tm.cell(1, 2).text = "无"
+    rm.save(resp_miss_path)
+    resp_miss_ast = parse_and_cache_document(resp_miss_path, "response", "ut_cmp_resp_miss", tender_ast, force_reparse=True)
+    assert len(resp_miss_ast.template_comparisons) == 1
+    assert resp_miss_ast.template_comparisons[0].matched is False
+    assert resp_miss_ast.template_comparisons[0].status == "missing"
+
+
+@pytest.mark.asyncio
+async def test_three_tier_scoring_acquisition_and_upload_api(tmp_path: Path) -> None:
+    init_db()
+
+    # Build a 2-sheet weighted independent scoring Excel (总评分表 + 技术评分表)
+    scoring_xlsx_bytes = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评审维度", "原始满分", "权重", "说明"],
+                ["技术评分", 100, 0.50, "详见技术评分表"],
+                ["报价评分", 100, 0.25, "低价基准法"],
+                ["商务资信", 100, 0.15, "企业资质与同业案例"],
+                ["POC演示", 100, 0.10, "现场原型演示验证"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分标准"],
+                ["需求响应", "核心功能满足度", 40, "全满足得35-40分"],
+                ["架构设计", "高可用与安全架构", 35, "架构清晰得30-35分"],
+                ["实施运维", "实施计划与售后服务", 25, "方案详实得20-25分"],
+            ],
+        },
+        pct_cells={
+            ("总评分表", 2, 3): True,
+            ("总评分表", 3, 3): True,
+            ("总评分表", 4, 3): True,
+            ("总评分表", 5, 3): True,
+        },
+    )
+    scoring_file = tmp_path / "独立评分表.xlsx"
+    scoring_file.write_bytes(scoring_xlsx_bytes)
+
+    # Synthetic multi-lot tender (A标段 vs B标段) with explicit scoring tables
+    tender_with_scoring = tmp_path / "tender_lots.docx"
+    td = docx.Document()
+    td.add_heading("第二章 评标方法", level=1)
+    td.add_heading("A标段：客服机器人", level=2)
+    ta = td.add_table(rows=3, cols=4)
+    for ci, h in enumerate(["一级指标", "二级指标", "分值", "评分标准"]):
+        ta.cell(0, ci).text = h
+    ta.cell(1, 0).text = "技术"
+    ta.cell(1, 1).text = "A标段专属对话引擎"
+    ta.cell(1, 2).text = "60"
+    ta.cell(1, 3).text = "A标段对话能力"
+    ta.cell(2, 0).text = "商务"
+    ta.cell(2, 1).text = "项目报价"
+    ta.cell(2, 2).text = "40"
+    ta.cell(2, 3).text = "低价优先"
+
+    td.add_heading("B标段：智能风控平台", level=2)
+    tb = td.add_table(rows=4, cols=4)
+    for ci, h in enumerate(["一级指标", "二级指标", "分值", "评分标准"]):
+        tb.cell(0, ci).text = h
+    tb.cell(1, 0).text = "技术方案"
+    tb.cell(1, 1).text = "B标段风控规则引擎"
+    tb.cell(1, 2).text = "55"
+    tb.cell(1, 3).text = "风控规则响应"
+    tb.cell(2, 0).text = "商务评价"
+    tb.cell(2, 1).text = "企业资质"
+    tb.cell(2, 2).text = "15"
+    tb.cell(2, 3).text = "ISO/CMMI证书"
+    tb.cell(3, 0).text = "商务评价"
+    tb.cell(3, 1).text = "项目报价"
+    tb.cell(3, 2).text = "30"
+    tb.cell(3, 3).text = "基准价法"
+    td.save(tender_with_scoring)
+    tender_lots_ast = parse_and_cache_document(tender_with_scoring, "tender", "ut_lots_t", force_reparse=True)
+
+    # Synthetic tender WITHOUT any scoring table (for Tier 3 industry convention)
+    tender_no_scoring = tmp_path / "tender_no_scoring.docx"
+    tn = docx.Document()
+    tn.add_heading("第一章 采购需求书", level=1)
+    tn.add_paragraph("本项目采购智能文档审核系统，需支持并发解析与权限隔离，提供三年维保。")
+    tn.save(tender_no_scoring)
+    tender_no_sc_ast = parse_and_cache_document(tender_no_scoring, "tender", "ut_nosc_t", force_reparse=True)
+
+    # 1. Test Scoring Upload API + Validation + Deletion
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_proj = await client.post("/api/projects", json={"name": "评分表API测试"})
+        pid = r_proj.json()["project"]["id"]
+
+        # Reject invalid extension
+        r_bad_ext = await client.post(
+            f"/api/projects/{pid}/scoring-table/upload",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        assert r_bad_ext.status_code == 400
+
+        # Reject corrupt empty Excel
+        r_corrupt = await client.post(
+            f"/api/projects/{pid}/scoring-table/upload",
+            files={"file": ("corrupt.xlsx", b"bad bytes", "application/octet-stream")},
+        )
+        assert r_corrupt.status_code == 400
+
+        # Upload valid 2-sheet weighted Excel
+        r_ok = await client.post(
+            f"/api/projects/{pid}/scoring-table/upload",
+            files={
+                "file": (
+                    "独立评分表.xlsx",
+                    scoring_xlsx_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_ok.status_code == 200
+        sdoc = r_ok.json()["project"]["scoring_doc"]
+        assert sdoc["filename"] == "独立评分表.xlsx"
+        assert sdoc["total_sheets"] == 2
+        assert sdoc["sheet_names"] == ["总评分表", "技术评分表"]
+
+        # Delete scoring doc cleanly
+        r_del = await client.delete(f"/api/projects/{pid}/scoring-table")
+        assert r_del.status_code == 200
+        assert r_del.json()["project"]["scoring_doc"] is None
+
+    # 2. Tier 1 fallback (Uploaded 2-sheet weighted Excel without double counting!)
+    uploaded_parsed = parse_excel_bytes(scoring_xlsx_bytes, "独立评分表.xlsx", "sc_up_1")
+    with patch("backend.agents.scoring_engine.LLM_GATEWAY.has_configured_key", return_value=False):
+        plan_t1 = await build_scoring_plan(
+            pid, tender_no_sc_ast, None, target_lot=None, uploaded_scoring_xls=uploaded_parsed
+        )
+    assert plan_t1.source == "uploaded_excel"
+    assert plan_t1.scoring_mode == "weighted"
+    assert plan_t1.total_max_score == 100.0
+    assert plan_t1.technical_max_score == 100.0
+    tech_items_t1 = [c for c in plan_t1.criteria if c.table_type == "technical"]
+    overall_items_t1 = [c for c in plan_t1.criteria if c.table_type == "overall"]
+    assert len(tech_items_t1) == 3  # 40 + 35 + 25 = 100, NO duplicate "技术评分 100"!
+    assert len(overall_items_t1) == 3  # 报价, 商务, POC
+
+    # 3. Tier 2 (Tender extraction strictly filtered to Lot B, excluding Lot A!)
+    txt_b, has_b, det_b = extract_tender_scoring_candidates(tender_lots_ast, target_lot="B")
+    assert has_b is True
+    assert "B标段风控规则引擎" in txt_b
+    assert "A标段专属对话引擎" not in txt_b
+    with patch("backend.agents.scoring_engine.LLM_GATEWAY.has_configured_key", return_value=False):
+        plan_t2 = await build_scoring_plan(pid, tender_lots_ast, None, target_lot="B")
+    assert plan_t2.source == "tender_extracted"
+    assert plan_t2.total_max_score == 100.0
+    assert plan_t2.technical_max_score == 55.0
+    assert all("A标段" not in c.title for c in plan_t2.criteria)
+    assert any("B标段风控规则引擎" in c.title for c in plan_t2.criteria)
+
+    # 4. Tier 3 (Industry convention synthesis when tender lacks any scoring table)
+    _, has_no, _ = extract_tender_scoring_candidates(tender_no_sc_ast)
+    assert has_no is False
+    with patch("backend.agents.scoring_engine.LLM_GATEWAY.has_configured_key", return_value=False):
+        plan_t3 = await build_scoring_plan(pid, tender_no_sc_ast, None)
+    assert plan_t3.source == "industry_convention"
+    assert plan_t3.scoring_mode == "weighted"
+    assert plan_t3.total_max_score == 100.0
+    assert plan_t3.technical_max_score == 100.0
+    dim_types = {d.dim_type for d in plan_t3.overall_dimensions}
+    assert {"technical", "price", "commercial", "poc"}.issubset(dim_types)
+
+
+@pytest.mark.asyncio
+async def test_full_divided_scoring_pipeline_math_and_all_exports(tmp_path: Path) -> None:
+    init_db()
+
+    # 1. Create Tender with embedded Excel quote template
+    tpl_xlsx = _make_xlsx_bytes(
+        {
+            "报价明细表": [
+                ["序号", "分项名称", "数量", "单价(元)", "合价(元)"],
+                [1, "平台建设", "", "", ""],
+                ["合计", "", "", "", ""],
+            ]
+        }
+    )
+    tender_path = tmp_path / "full_tender.docx"
+    td = docx.Document()
+    td.add_heading("第一章 采购需求", level=1)
+    td.add_paragraph("采购项目名称：智慧数据分析平台项目")
+    td.add_paragraph("系统须支持每秒 1000 并发请求、双活高可用部署，并提供三年原厂维保。")
+    td.add_heading("第二章 报价格式", level=1)
+    td.add_paragraph("请按附件报价明细表模板填写。")
+    td.save(tender_path)
+    _inject_embedded_file_into_docx(tender_path, "word/embeddings/报价明细模板.xlsx", tpl_xlsx, "请按附件报价明细表模板填写")
+
+    # 2. Create Response with rich technical proposal + intentionally mismatched quote table (missing 数量)
+    resp_path = tmp_path / "full_response.docx"
+    rd = docx.Document()
+    rd.add_heading("第一章 技术方案与架构设计", level=1)
+    rd.add_paragraph("我方平台支持 1500 TPS 并发处理能力，采用双活高可用架构，满足全部核心功能需求，并提供三年 7×24 小时原厂维保。")
+    rd.add_heading("第二章 报价明细表", level=1)
+    rt = rd.add_table(rows=3, cols=4)
+    for ci, h in enumerate(["序号", "分项名称", "单价(元)", "合价(元)"]):
+        rt.cell(0, ci).text = h
+    rt.cell(1, 0).text = "1"
+    rt.cell(1, 1).text = "平台建设"
+    rt.cell(1, 2).text = "800000"
+    rt.cell(1, 3).text = "800000"
+    rt.cell(2, 0).text = "合计"
+    rt.cell(2, 3).text = "800000"
+    rd.add_heading("第三章 商务资质与POC方案", level=1)
+    rd.add_paragraph("公司具备 ISO9001 与 CMMI5 认证，已完成多家大型银行同类项目，并准备完整 POC 演示环境与测试用例。")
+    rd.save(resp_path)
+
+    # 3. Create 2-sheet weighted independent scoring table Excel
+    scoring_bytes = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评审维度", "原始满分", "权重", "说明"],
+                ["技术评分", 100, 0.50, "详见技术评分表"],
+                ["报价评分", 100, 0.25, "基准价法"],
+                ["商务资信", 100, 0.15, "资质与业绩"],
+                ["POC演示", 100, 0.10, "现场演示"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分标准"],
+                ["架构能力", "高并发与双活架构", 60, "满足1000并发及双活得满分"],
+                ["服务保障", "售后维保方案", 40, "三年原厂维保得满分"],
+            ],
+        },
+        pct_cells={
+            ("总评分表", 2, 3): True,
+            ("总评分表", 3, 3): True,
+            ("总评分表", 4, 3): True,
+            ("总评分表", 5, 3): True,
+        },
+    )
+
+    seen_scoring_worker_prompts: list[str] = []
+
+    async def mock_chat_json(
+        project_id: str,
+        role: str,
+        system_prompt: str,
+        user_prompt: str,
+        image_paths: list[Path] | None = None,
+        temperature: float = 0.1,
+        max_tokens: int = 4096,
+    ) -> tuple[dict[str, Any], str, int]:
+        from backend.db import record_token_usage
+
+        record_token_usage(project_id, role, "dashscope", f"mock-{role}", 900, 250, 0.002, 80)
+
+        if role == "master" and "overall_dimensions" in system_prompt:
+            return (
+                {
+                    "source": "uploaded_excel",
+                    "source_note": "解析自独立评分表《项目评分标准.xlsx》",
+                    "scoring_mode": "weighted",
+                    "total_max_score": 100,
+                    "overall_dimensions": [
+                        {"dim_id": "DIM-TECH", "name": "技术评分", "dim_type": "technical", "raw_max_score": 100, "weight": 0.5, "weighted_max_score": 50, "evaluable_from_bid": True, "linked_table": "technical"},
+                        {"dim_id": "DIM-PRICE", "name": "报价评分", "dim_type": "price", "raw_max_score": 100, "weight": 0.25, "weighted_max_score": 25, "evaluable_from_bid": False, "linked_table": "overall"},
+                        {"dim_id": "DIM-COMM", "name": "商务资信", "dim_type": "commercial", "raw_max_score": 100, "weight": 0.15, "weighted_max_score": 15, "evaluable_from_bid": True, "linked_table": "overall"},
+                        {"dim_id": "DIM-POC", "name": "POC演示", "dim_type": "poc", "raw_max_score": 100, "weight": 0.1, "weighted_max_score": 10, "evaluable_from_bid": False, "linked_table": "overall"},
+                    ],
+                    "technical_criteria": [
+                        {"dimension_id": "DIM-TECH", "category": "架构能力", "title": "高并发与双活架构", "max_score": 60, "scoring_rules": "满足1000并发与双活", "tender_source": "技术评分表", "search_keywords": ["并发", "双活", "架构"]},
+                        {"dimension_id": "DIM-TECH", "category": "服务保障", "title": "售后维保方案", "max_score": 40, "scoring_rules": "三年原厂维保", "tender_source": "技术评分表", "search_keywords": ["维保", "售后"]},
+                    ],
+                    "overall_criteria": [
+                        {"dimension_id": "DIM-PRICE", "dim_type": "price", "category": "报价评分", "title": "投标报价评估", "max_score": 100, "scoring_rules": "基准价法", "tender_source": "总评分表", "search_keywords": ["报价明细表"], "evaluable_from_bid": False},
+                        {"dimension_id": "DIM-COMM", "dim_type": "commercial", "category": "商务资信", "title": "资质与案例", "max_score": 100, "scoring_rules": "ISO/CMMI与案例", "tender_source": "总评分表", "search_keywords": ["ISO", "CMMI", "银行"], "requires_vision": False, "evaluable_from_bid": True},
+                        {"dimension_id": "DIM-POC", "dim_type": "poc", "category": "POC演示", "title": "POC演示准备", "max_score": 100, "scoring_rules": "现场原型演示", "tender_source": "总评分表", "search_keywords": ["POC", "演示"], "evaluable_from_bid": False},
+                    ],
+                },
+                "mock-master",
+                100,
+            )
+
+        if role == "master" and "items" in system_prompt:
+            return (
+                {
+                    "target_lot": "",
+                    "plan_intro": "已提取核心核查清单。",
+                    "items": [
+                        {
+                            "category": "technical_scoring",
+                            "title": "高并发与高可用架构响应",
+                            "requirement_text": "支持1000并发及双活部署",
+                            "tender_source": "第一章",
+                            "risk_level": "score_loss",
+                            "requires_vision": False,
+                            "search_keywords": ["并发", "双活"],
+                        }
+                    ],
+                },
+                "mock-master",
+                100,
+            )
+
+        if role == "text_worker" and "awarded_score" in system_prompt:
+            seen_scoring_worker_prompts.append(user_prompt)
+            if "高并发与双活架构" in user_prompt:
+                # Deliberately return out-of-range score (999) to verify strict clamping to max_score=60 -> wait, let's test clamping to 60 and 20 for the other so total tech = 80!
+                return (
+                    {
+                        "score_status": "scored",
+                        "awarded_score": 999,  # Must clamp to 60.0!
+                        "score_tier": "一档",
+                        "matched_section_ids": ["sec_0001"],
+                        "tender_evidence": "招标要求 1000 并发与双活高可用。",
+                        "response_evidence": "响应支持 1500 TPS 与双活部署。",
+                        "rationale": "全面超越招标性能指标，给予满分。",
+                        "improvement_tip": "",
+                    },
+                    "mock-text",
+                    60,
+                )
+            if "售后维保方案" in user_prompt:
+                return (
+                    {
+                        "score_status": "scored",
+                        "awarded_score": 20.0,  # Tech raw total = 60 + 20 = 80/100 => weighted 40.0/50
+                        "score_tier": "二档",
+                        "matched_section_ids": ["sec_0001"],
+                        "tender_evidence": "要求三年原厂维保。",
+                        "response_evidence": "承诺三年 7×24 维保但缺少详细应急 SLA。",
+                        "rationale": "维保年限满足但缺少应急排障时效指标，扣 20 分。",
+                        "improvement_tip": "补充 15 分钟响应与 2 小时恢复 SLA 承诺。",
+                    },
+                    "mock-text",
+                    60,
+                )
+            if "投标报价评估" in user_prompt:
+                return (
+                    {
+                        "score_status": "estimated",
+                        "awarded_score": 80.0,  # Price weighted = 80/100 * 25 = 20.0/25
+                        "score_tier": "基准预估",
+                        "matched_section_ids": ["sec_0002"],
+                        "tender_evidence": "按基准价法计算报价分。",
+                        "response_evidence": "报价总额 800000 元，表格缺数量列。",
+                        "rationale": "基准价待开标确定，暂按完整响应基准预估。",
+                        "improvement_tip": "补齐报价表缺少的「数量」列。",
+                    },
+                    "mock-text",
+                    60,
+                )
+            if "资质与案例" in user_prompt:
+                return (
+                    {
+                        "score_status": "scored",
+                        "awarded_score": 80.0,  # Commercial weighted = 80/100 * 15 = 12.0/15
+                        "score_tier": "良好",
+                        "matched_section_ids": ["sec_0003"],
+                        "tender_evidence": "具备 ISO/CMMI 与银行案例。",
+                        "response_evidence": "具备 ISO9001/CMMI5 及多家银行案例。",
+                        "rationale": "资质齐全，案例数量良好。",
+                        "improvement_tip": "补充合同关键页扫描件。",
+                    },
+                    "mock-text",
+                    60,
+                )
+            return (
+                {
+                    "score_status": "estimated",
+                    "awarded_score": 90.0,  # POC weighted = 90/100 * 10 = 9.0/10
+                    "score_tier": "准备充分",
+                    "matched_section_ids": ["sec_0003"],
+                    "tender_evidence": "需进行现场 POC 演示。",
+                    "response_evidence": "已准备完整 POC 环境与测试用例。",
+                    "rationale": "书面 POC 方案完备，最终分值待现场实测。",
+                    "improvement_tip": "",
+                },
+                "mock-text",
+                60,
+            )
+
+        if role == "text_worker":
+            return (
+                {
+                    "compliance_status": "passed",
+                    "matched_section_ids": ["sec_0001"],
+                    "evidence_excerpt": "支持 1500 TPS 双活部署。",
+                    "conclusion": "技术指标已完整响应。",
+                    "remediation": "",
+                },
+                "mock-text",
+                50,
+            )
+
+        if role == "report_assembler":
+            return (
+                {
+                    "overall_verdict": "high_risk",
+                    "verdict_label": "报价表缺列待修正，其余响应良好",
+                    "readiness_score": 78,
+                    "executive_summary": "模拟综合评分 81.0/100（技术标 80/100），但报价明细表缺少「数量」列，须在封标前对齐招标 Excel 模板。",
+                    "key_risks": ["报价明细表缺少招标模板要求的「数量」列"],
+                    "priority_actions": ["按招标报价明细模板补齐「数量」列", "补充维保 SLA 指标以提升技术分"],
+                },
+                "mock-report",
+                80,
+            )
+        return ({"action": "reply", "reply_markdown": "收到"}, "mock-master", 40)
+
+    with (
+        patch("backend.llm.gateway.LLM_GATEWAY.has_configured_key", return_value=True),
+        patch("backend.llm.gateway.LLM_GATEWAY.chat_json", new=AsyncMock(side_effect=mock_chat_json)),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_c = await client.post("/api/projects", json={"name": "端到端评分与模板测试"})
+            pid = r_c.json()["project"]["id"]
+
+            await client.post(
+                f"/api/projects/{pid}/documents/upload",
+                data={"doc_role": "tender"},
+                files={"file": (tender_path.name, tender_path.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            )
+            await client.post(
+                f"/api/projects/{pid}/documents/upload",
+                data={"doc_role": "response"},
+                files={"file": (resp_path.name, resp_path.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            )
+            r_sc = await client.post(
+                f"/api/projects/{pid}/scoring-table/upload",
+                files={"file": ("项目评分标准.xlsx", scoring_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            assert r_sc.status_code == 200
+
+            # Plan
+            r_plan = await client.post(f"/api/projects/{pid}/plan", json={"async_run": False})
+            assert r_plan.status_code == 200
+            p_plan = r_plan.json()["project"]
+            assert any("模板格式" in it["title"] for it in p_plan["checklist"])
+            assert p_plan["scoring_plan"]["source"] == "uploaded_excel"
+            assert len(p_plan["scoring_plan"]["criteria"]) == 5
+
+            # Execute inspection + divided scoring workflow
+            from backend.agents.worker_engine import execute_inspection_workflow
+
+            await execute_inspection_workflow(pid, recheck_only=False)
+
+            # Verify scoring workers searched BOTH tender and response documents!
+            assert len(seen_scoring_worker_prompts) == 5
+            assert all("【一、从官方招标文件检索到的对应要求内容】" in p for p in seen_scoring_worker_prompts)
+            assert all("【二、从我方投标响应文件检索到的对应内容】" in p for p in seen_scoring_worker_prompts)
+            assert any("1000 并发" in p for p in seen_scoring_worker_prompts)
+
+            r_done = await client.get(f"/api/projects/{pid}")
+            done = r_done.json()["project"]
+            rep = done["report"]
+            ss = rep["scoring_summary"]
+            assert ss is not None
+            # Weighted math verification: 40 + 20 + 12 + 9 = 81.0 / 100.0
+            assert ss["technical_score"] == 80.0
+            assert ss["technical_max_score"] == 100.0
+            assert ss["technical_weighted_score"] == 40.0
+            assert ss["technical_weighted_max"] == 50.0
+            assert ss["final_score"] == 81.0
+            assert ss["final_max_score"] == 100.0
+            assert ss["evaluated_score"] == 52.0  # Technical (40) + Commercial (12)
+            assert ss["evaluated_max_score"] == 65.0
+            assert ss["grade_label"] == "良好"
+            assert set(ss["estimated_dimensions"]) == {"报价评分", "POC演示"}
+
+            # Template comparison surfaced on report AND enforced fatal guard on template checklist item!
+            assert len(rep["template_comparisons"]) == 1
+            assert rep["template_comparisons"][0]["status"] == "inconsistent"
+            tpl_chk = next(it for it in done["checklist"] if "模板格式" in it["title"])
+            assert tpl_chk["compliance_status"] == "partial"  # Hard guard prevented false "passed"!
+
+            # Verify Standalone HTML export sanitizes scoring_doc.source_path and embeds scoring + template data
+            r_html = await client.get(f"/api/projects/{pid}/export/html")
+            assert r_html.status_code == 200
+            m_snap = re.search(
+                r'<script id="bidguard-report-snapshot" type="application/json">(.*?)</script>',
+                r_html.text,
+                re.DOTALL,
+            )
+            assert m_snap is not None
+            snap = json.loads(m_snap.group(1))
+            assert "source_path" not in snap["project"]["scoring_doc"]["metadata"]
+            assert snap["project"]["report"]["scoring_summary"]["final_score"] == 81.0
+            assert len(snap["project"]["report"]["template_comparisons"]) == 1
+
+            # Verify DOCX export contains prominent scoring & template comparison sections
+            r_docx = await client.get(f"/api/projects/{pid}/export/docx")
+            assert r_docx.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(r_docx.content)) as zdoc:
+                doc_xml_text = zdoc.read("word/document.xml").decode("utf-8")
+                assert "模拟评分总览" in doc_xml_text
+                assert "81 / 100" in doc_xml_text
+                assert "招标内嵌 Excel 模板格式一致性比对" in doc_xml_text
+
+            # Verify XLSX export contains 模拟评分表 and 模板格式比对 sheets
+            r_xlsx = await client.get(f"/api/projects/{pid}/export/xlsx")
+            assert r_xlsx.status_code == 200
+            wb_out = load_workbook(io.BytesIO(r_xlsx.content))
+            assert "模拟评分表" in wb_out.sheetnames
+            assert "模板格式比对" in wb_out.sheetnames
+            wb_out.close()
+
+
+def test_scoring_summary_math_with_not_evaluable_and_zero_clamping() -> None:
+    plan = ScoringPlan(
+        source="industry_convention",
+        source_label="行业惯例构建",
+        scoring_mode="weighted",
+        total_max_score=100.0,
+        technical_max_score=100.0,
+        overall_dimensions=[
+            OverallScoringDimension(dim_id="D-T", name="技术评分", dim_type="technical", raw_max_score=100, weight=0.6, weighted_max_score=60, linked_table="technical"),
+            OverallScoringDimension(dim_id="D-P", name="报价评分", dim_type="price", raw_max_score=100, weight=0.3, weighted_max_score=30, evaluable_from_bid=False),
+            OverallScoringDimension(dim_id="D-POC", name="POC演示", dim_type="poc", raw_max_score=100, weight=0.1, weighted_max_score=10, evaluable_from_bid=False),
+        ],
+        criteria=[
+            ScoringCriterionItem(criterion_id="T1", table_type="technical", dimension_id="D-T", dim_type="technical", title="技术1", max_score=100, score_status="scored", awarded_score=90.0),
+            ScoringCriterionItem(criterion_id="O1", table_type="overall", dimension_id="D-P", dim_type="price", title="报价", max_score=100, score_status="scored", awarded_score=0.0, rationale="报价表留空"),
+            ScoringCriterionItem(criterion_id="O2", table_type="overall", dimension_id="D-POC", dim_type="poc", title="POC", max_score=100, score_status="not_evaluable", awarded_score=None),
+        ],
+    )
+    summary = aggregate_scoring_summary(plan)
+    assert summary.technical_score == 90.0
+    assert summary.technical_weighted_score == 54.0
+    assert summary.final_score == 54.0
+    assert summary.evaluated_score == 54.0
+    assert summary.evaluated_max_score == 90.0  # Technical 60 + Price 30 (strictly scored 0)
+    assert "POC演示" in summary.estimated_dimensions
+    assert any("报价" in d for d in summary.top_deductions)
+
+
+def test_sqlite_v070_migration_and_frontend_scoring_ui_bundle(tmp_path: Path) -> None:
+    # 1. Simulate legacy v0.7.0 SQLite DB without scoring_doc_json / scoring_plan_json
+    legacy_db = tmp_path / "legacy_v070.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            stage TEXT NOT NULL DEFAULT 'idle',
+            target_lot TEXT NOT NULL DEFAULT '',
+            tender_doc_json TEXT,
+            response_doc_json TEXT,
+            report_json TEXT,
+            telemetry_json TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO projects (id, name, created_at, updated_at, telemetry_json) VALUES (?, ?, ?, ?, ?)",
+        ("proj_legacy", "旧版项目", "2026-01-01T00:00:00", "2026-01-01T00:00:00", '{"project_id":"proj_legacy"}'),
+    )
+    conn.commit()
+    conn.close()
+
+    with patch("backend.db.DB_PATH", legacy_db):
+        init_db()
+        c2 = get_conn()
+        cols = {r["name"] for r in c2.execute("PRAGMA table_info(projects)").fetchall()}
+        row = c2.execute("SELECT name FROM projects WHERE id = 'proj_legacy'").fetchone()
+        c2.close()
+    assert "scoring_doc_json" in cols
+    assert "scoring_plan_json" in cols
+    assert row is not None and row["name"] == "旧版项目"
+
+    # 2. Verify compiled frontend bundle contains the new restrained macOS scoring & template UI strings
+    js_files = list((FRONTEND_DIST_DIR / "assets").glob("*.js"))
+    assert js_files, "Compiled JS bundle must exist"
+    js_text = js_files[0].read_text(encoding="utf-8")
+    for expected in (
+        "评分表",
+        "上传 Excel（可选，留空自动提取）",
+        "模拟最终评分",
+        "技术评分表",
+        "评分明细",
+        "模板比对",
+        "内嵌 Excel：",
+    ):
+        assert expected in js_text
