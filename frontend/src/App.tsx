@@ -158,6 +158,27 @@ export const App: React.FC = () => {
     }
   }, [bootstrapWorkbench]);
 
+  // Desktop single-window lifecycle channel (active on both SetupGate and Workbench; skipped in offline snapshots)
+  useEffect(() => {
+    if (isSnapshot) return;
+    const es = new EventSource('/api/lifecycle/stream');
+    const notifyClosing = () => {
+      try {
+        es.close();
+        navigator.sendBeacon?.('/api/lifecycle/closing');
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pagehide', notifyClosing);
+    window.addEventListener('beforeunload', notifyClosing);
+    return () => {
+      window.removeEventListener('pagehide', notifyClosing);
+      window.removeEventListener('beforeunload', notifyClosing);
+      es.close();
+    };
+  }, [isSnapshot]);
+
   // Initial setup gate check (blocks workbench until API & model configuration is complete)
   useEffect(() => {
     if (isSnapshot) return;

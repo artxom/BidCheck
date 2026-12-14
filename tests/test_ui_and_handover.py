@@ -833,6 +833,7 @@ def test_windows_packaging_frozen_paths_and_launcher_selftest(tmp_path) -> None:
     selftest_payload = json.loads(selftest_json.read_text(encoding="utf-8"))
     assert selftest_payload["ok"] is True
     assert selftest_payload["setup_gate_verified"] is True
+    assert selftest_payload["single_window_mode"] is True
 
     # 4. Synthetic .docx parse + Word/Excel export verification (runs on CI without confidential fixtures)
     init_db()
@@ -896,12 +897,13 @@ def test_windows_packaging_frozen_paths_and_launcher_selftest(tmp_path) -> None:
     spec_file = BASE_DIR / "packaging" / "bidguard.spec"
     iss_file = BASE_DIR / "packaging" / "bidguard.iss"
     ps_script = BASE_DIR / "scripts" / "build_windows.ps1"
+    launcher_file = BASE_DIR / "launcher.py"
     assert workflow_file.exists() and spec_file.exists() and iss_file.exists() and ps_script.exists()
     wf_text = workflow_file.read_text(encoding="utf-8")
     for expected in (
         "windows-latest",
-        "BidGuard-Windows-x64.zip",
-        "BidGuard-Setup-x64.exe",
+        "BidGuard-v${{ env.APP_VERSION }}-Windows-x64.zip",
+        "BidGuard-v${{ env.APP_VERSION }}-Setup-x64.exe",
         "softprops/action-gh-release",
         "-RequireInstaller",
     ):
@@ -909,10 +911,138 @@ def test_windows_packaging_frozen_paths_and_launcher_selftest(tmp_path) -> None:
     spec_text = spec_file.read_text(encoding="utf-8")
     assert 'collect_all("PIL")' in spec_text
     assert "vcruntime140.dll" in spec_text
+    assert '"tkinter"' in spec_text and "excludes=" in spec_text
     iss_text = iss_file.read_text(encoding="utf-8")
-    assert "BidGuard-Setup-x64" in iss_text
+    assert "OutputBaseFilename=BidGuard-v{#AppVersion}-Setup-x64" in iss_text
+    assert "SetupWindowTitle=安装 — {#AppFullName} v{#AppVersion}" in iss_text
     assert "PrivilegesRequired=lowest" in iss_text
-    assert "--self-test" in ps_script.read_text(encoding="utf-8")
+    ps_text = ps_script.read_text(encoding="utf-8")
+    assert "--self-test" in ps_text
+    assert 'BidGuard-v$AppVersion-Setup-x64.exe' in ps_text
+    assert 'BidGuard-v$AppVersion-Windows-x64.zip' in ps_text
+    launcher_text = launcher_file.read_text(encoding="utf-8")
+    assert "_run_controller_window" not in launcher_text
+    assert "tkinter" not in launcher_text
+
+
+def test_single_window_desktop_lifecycle_and_profile_preferences(tmp_path) -> None:
+    import json
+    import threading
+    import time
+    import types
+
+    import launcher
+    from backend.main import (
+        get_client_lifecycle_snapshot,
+        reset_client_lifecycle,
+        signal_lifecycle_shutdown,
+    )
+
+    # 1. Verify isolated browser profile disables background mode & preserves user prefs
+    data_dir = tmp_path / "data"
+    prefs_file = data_dir / "app_profile" / "Default" / "Preferences"
+    prefs_file.parent.mkdir(parents=True, exist_ok=True)
+    prefs_file.write_text(json.dumps({"custom_pref": "keep-me"}), encoding="utf-8")
+
+    prof_dir = launcher._prepare_app_profile_dir(data_dir)
+    assert prof_dir == data_dir / "app_profile"
+    saved_prefs = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert saved_prefs["custom_pref"] == "keep-me"
+    assert saved_prefs["background_mode"]["enabled"] is False
+    assert saved_prefs["browser"]["background_mode_enabled"] is False
+    assert saved_prefs["startup_boost"]["enabled"] is False
+
+    # 2. Verify live /api/lifecycle/stream + /api/lifecycle/closing state transitions
+    reset_client_lifecycle()
+    port = launcher.find_available_port("127.0.0.1", preferred=18812)
+    server, thread = launcher._start_uvicorn_thread("127.0.0.1", port)
+    try:
+        launcher._wait_for_health("127.0.0.1", port, thread, timeout_s=10.0)
+        import httpx
+
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            with client.stream("GET", "/api/lifecycle/stream") as resp:
+                assert resp.status_code == 200
+                line = next(resp.iter_lines())
+                assert "hello" in line
+                snap_open = get_client_lifecycle_snapshot()
+                assert snap_open["has_ever_connected"] is True
+                assert snap_open["active_clients"] >= 1
+            # Stream closed -> wait briefly for server disconnect handler
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if get_client_lifecycle_snapshot()["active_clients"] == 0:
+                    break
+                time.sleep(0.05)
+            snap_closed = get_client_lifecycle_snapshot()
+            assert snap_closed["active_clients"] == 0
+            assert snap_closed["last_disconnect_at"] is not None
+
+            r_beacon = client.post("/api/lifecycle/closing")
+            assert r_beacon.status_code == 200
+            assert get_client_lifecycle_snapshot()["last_closing_beacon_at"] is not None
+    finally:
+        signal_lifecycle_shutdown()
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        reset_client_lifecycle()
+
+    # 3. Verify _wait_for_app_exit survives F5 reload reconnect & exits on window close
+    fake_server = types.SimpleNamespace(should_exit=False)
+    stop_evt = threading.Event()
+    alive_thread = threading.Thread(target=lambda: stop_evt.wait(5.0), daemon=True)
+    alive_thread.start()
+
+    state = {
+        "has_ever_connected": True,
+        "active_clients": 0,
+        "last_disconnect_at": time.monotonic(),
+        "last_closing_beacon_at": time.monotonic(),
+    }
+
+    class _FakeProc:
+        def __init__(self, exited: bool = False) -> None:
+            self._exited = exited
+            self.terminated = False
+
+        def poll(self):
+            return 0 if self._exited else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._exited = True
+
+    # 3a. Reload reconnects before grace expires -> watcher does NOT exit early
+    proc_reload = _FakeProc(exited=False)
+
+    def _simulate_reload_then_close() -> None:
+        time.sleep(0.06)
+        state["active_clients"] = 1  # Page reloaded!
+        time.sleep(0.15)
+        now = time.monotonic()
+        state["active_clients"] = 0
+        state["last_disconnect_at"] = now
+        state["last_closing_beacon_at"] = now
+
+    t_sim = threading.Thread(target=_simulate_reload_then_close, daemon=True)
+    t_sim.start()
+    t0 = time.monotonic()
+    launcher._wait_for_app_exit(
+        fake_server,
+        alive_thread,
+        proc_reload,
+        lambda: dict(state),
+        poll_interval_s=0.02,
+        proc_exit_grace_s=0.08,
+        closing_grace_s=0.14,
+        unexpected_disconnect_grace_s=0.5,
+    )
+    elapsed = time.monotonic() - t0
+    t_sim.join(timeout=2.0)
+    stop_evt.set()
+    alive_thread.join(timeout=2.0)
+    assert elapsed >= 0.30, f"Watcher exited prematurely during F5 reload ({elapsed:.3f}s)"
+    assert proc_reload.terminated is True
 
 
 @pytest.mark.asyncio

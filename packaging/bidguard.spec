@@ -63,8 +63,6 @@ hiddenimports = [
     "PIL.JpegImagePlugin",
     "PIL.PngImagePlugin",
     "PIL.WebPImagePlugin",
-    "tkinter",
-    "tkinter.ttk",
 ]
 
 a = Analysis(
@@ -76,7 +74,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "_pytest"],
+    excludes=["pytest", "_pytest", "tkinter", "_tkinter"],
     noarchive=False,
 )
 

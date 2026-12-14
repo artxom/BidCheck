@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +131,10 @@ def _clear_runtime_state() -> None:
 
 
 def _find_msedge_executable() -> str | None:
+    if sys.platform == "darwin":
+        mac_edge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        if os.path.isfile(mac_edge):
+            return mac_edge
     candidates = [
         os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
         os.path.join(os.environ.get("ProgramFiles", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -142,6 +147,10 @@ def _find_msedge_executable() -> str | None:
 
 
 def _find_chrome_executable() -> str | None:
+    if sys.platform == "darwin":
+        mac_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        if os.path.isfile(mac_chrome):
+            return mac_chrome
     candidates = [
         os.path.join(os.environ.get("ProgramFiles", ""), "Google", "Chrome", "Application", "chrome.exe"),
         os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
@@ -153,39 +162,109 @@ def _find_chrome_executable() -> str | None:
     return shutil.which("chrome")
 
 
-def open_workbench_window(url: str, app_mode: bool = True) -> None:
-    """Open BidGuard in Edge/Chrome --app chromeless window on Windows when available, else default browser."""
-    if sys.platform == "win32" and app_mode:
+def _prepare_app_profile_dir(data_dir: Path) -> Path:
+    """Create a dedicated Chromium app profile dir with background-mode & startup-boost disabled."""
+    profile_dir = data_dir / "app_profile"
+    default_dir = profile_dir / "Default"
+    try:
+        default_dir.mkdir(parents=True, exist_ok=True)
+        prefs_path = default_dir / "Preferences"
+        prefs: dict[str, Any] = {}
+        if prefs_path.is_file():
+            try:
+                loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    prefs = loaded
+            except Exception:
+                prefs = {}
+
+        bg_mode = prefs.get("background_mode")
+        if not isinstance(bg_mode, dict):
+            bg_mode = {}
+        bg_mode["enabled"] = False
+        prefs["background_mode"] = bg_mode
+
+        browser_cfg = prefs.get("browser")
+        if not isinstance(browser_cfg, dict):
+            browser_cfg = {}
+        browser_cfg["background_mode_enabled"] = False
+        prefs["browser"] = browser_cfg
+
+        startup_boost = prefs.get("startup_boost")
+        if not isinstance(startup_boost, dict):
+            startup_boost = {}
+        startup_boost["enabled"] = False
+        prefs["startup_boost"] = startup_boost
+
+        prefs_path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return profile_dir
+
+
+def _focus_existing_workbench_window(title_hint: str = "标书智检") -> bool:
+    """Bring an already-open BidGuard desktop window to the foreground on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        matched_hwnd: list[int] = []
+
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if title_hint in buf.value:
+                matched_hwnd.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(enum_proc_type(_callback), 0)
+        if not matched_hwnd:
+            return False
+        hwnd = matched_hwnd[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def open_workbench_window(
+    url: str,
+    app_mode: bool = True,
+    profile_dir: Path | None = None,
+) -> subprocess.Popen[Any] | None:
+    """Open BidGuard in a single chromeless Edge/Chrome --app window when available, else default browser."""
+    if app_mode and sys.platform in ("win32", "darwin"):
         for browser_exe in (_find_msedge_executable(), _find_chrome_executable()):
             if browser_exe:
+                cmd = [
+                    browser_exe,
+                    f"--app={url}",
+                    "--window-size=1360,860",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-background-mode",
+                    "--disable-features=msEdgeStartupBoost",
+                ]
+                if profile_dir is not None:
+                    cmd.append(f"--user-data-dir={profile_dir}")
                 try:
-                    subprocess.Popen([browser_exe, f"--app={url}", "--window-size=1360,860"])
-                    return
+                    return subprocess.Popen(cmd)
                 except OSError:
                     continue
     webbrowser.open(url)
-
-
-def _open_directory(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
-
-
-def _resolve_icon_path() -> Path | None:
-    from backend.config import BASE_DIR, BUNDLE_DIR
-
-    for candidate in (
-        BUNDLE_DIR / "bidguard.ico",
-        BASE_DIR / "bidguard.ico",
-        BASE_DIR / "build" / "bidguard.ico",
-    ):
-        if candidate.is_file():
-            return candidate
     return None
 
 
@@ -254,10 +333,6 @@ def _verify_bundled_libraries() -> None:
     root = etree.Element("ok")
     assert root.tag == "ok"
 
-    if sys.platform == "win32" and getattr(sys, "frozen", False):
-        import tkinter  # noqa: F401
-        from tkinter import ttk  # noqa: F401
-
 
 def _write_selftest_result(out_path: str, payload: dict[str, Any]) -> None:
     if not out_path:
@@ -268,7 +343,7 @@ def _write_selftest_result(out_path: str, payload: dict[str, Any]) -> None:
 
 
 def _run_self_test(out_path: str) -> int:
-    from backend.main import APP_VERSION
+    from backend.main import APP_VERSION, signal_lifecycle_shutdown
 
     port = find_available_port("127.0.0.1", preferred=18765)
     server: uvicorn.Server | None = None
@@ -285,6 +360,10 @@ def _run_self_test(out_path: str) -> int:
             r_root = client.get("/")
             if r_root.status_code != 200 or "标书智检" not in r_root.text:
                 raise RuntimeError(f"Unexpected SPA root response: status={r_root.status_code}")
+
+            r_closing = client.post("/api/lifecycle/closing")
+            if r_closing.status_code != 200 or r_closing.json().get("ok") is not True:
+                raise RuntimeError(f"Unexpected /api/lifecycle/closing response: {r_closing.status_code}")
 
             r_settings = client.get("/api/settings")
             if r_settings.status_code != 200:
@@ -303,7 +382,7 @@ def _run_self_test(out_path: str) -> int:
             complete_cfg = json.loads(json.dumps(settings_data["settings"]))
             complete_cfg["providers"][0]["api_key"] = "sk-selftest-valid"
             first_pid = complete_cfg["providers"][0]["id"]
-            for rkey, route in complete_cfg["routes"].items():
+            for _rkey, route in complete_cfg["routes"].items():
                 route["provider_id"] = first_pid
                 if not route.get("model"):
                     route["model"] = "qwen-plus"
@@ -317,7 +396,13 @@ def _run_self_test(out_path: str) -> int:
 
         _verify_bundled_libraries()
 
-        payload = {"ok": True, "version": APP_VERSION, "port": port, "setup_gate_verified": True}
+        payload = {
+            "ok": True,
+            "version": APP_VERSION,
+            "port": port,
+            "setup_gate_verified": True,
+            "single_window_mode": True,
+        }
         _write_selftest_result(out_path, payload)
         print("SELF_TEST_OK")
         return 0
@@ -326,93 +411,68 @@ def _run_self_test(out_path: str) -> int:
         print(f"SELF_TEST_FAILED: {exc}", file=sys.stderr)
         return 1
     finally:
+        signal_lifecycle_shutdown()
         if server is not None:
             server.should_exit = True
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
 
 
-def _run_controller_window(url: str, data_dir: Path, server: uvicorn.Server) -> bool:
-    """Launch compact desktop status/control window. Returns False if tkinter cannot initialize."""
-    try:
-        if sys.platform == "win32":
-            try:
-                import ctypes
+def _wait_for_app_exit(
+    server: Any,
+    thread: threading.Thread,
+    browser_proc: Any,
+    get_lifecycle_snapshot: Callable[[], dict[str, Any]],
+    *,
+    poll_interval_s: float = 0.25,
+    proc_exit_grace_s: float = 1.5,
+    closing_grace_s: float = 4.0,
+    unexpected_disconnect_grace_s: float = 12.0,
+    startup_proc_timeout_s: float = 15.0,
+    startup_fallback_timeout_s: float = 60.0,
+) -> None:
+    """Keep the embedded local server alive only while the single desktop app window is open.
 
-                ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
-            except Exception:
-                pass
+    Combines isolated browser process monitoring with the frontend SSE presence channel:
+    - Page reloads (F5/Ctrl+R) reconnect well within the grace window without stopping the server.
+    - Minimizing the window keeps the SSE stream open indefinitely; sleep/wake gets a generous reconnect window.
+    - Closing the window drops active_clients to 0 and exits cleanly with zero background window.
+    """
+    launch_started = time.monotonic()
+    while not getattr(server, "should_exit", False) and thread.is_alive():
+        snap = get_lifecycle_snapshot()
+        has_connected = bool(snap.get("has_ever_connected"))
+        active_clients = int(snap.get("active_clients") or 0)
+        last_disconnect = snap.get("last_disconnect_at")
+        last_closing = snap.get("last_closing_beacon_at")
+        proc_exited = browser_proc is not None and browser_proc.poll() is not None
+        now = time.monotonic()
 
-        import tkinter as tk
-        from tkinter import ttk
+        if has_connected:
+            if active_clients <= 0:
+                since_disconnect = (now - float(last_disconnect)) if last_disconnect is not None else 0.0
+                had_closing_beacon = (
+                    last_closing is not None
+                    and last_disconnect is not None
+                    and float(last_closing) >= float(last_disconnect) - 3.0
+                )
+                if proc_exited and since_disconnect >= proc_exit_grace_s:
+                    break
+                effective_grace = closing_grace_s if had_closing_beacon else unexpected_disconnect_grace_s
+                if since_disconnect >= effective_grace:
+                    if browser_proc is not None and browser_proc.poll() is None:
+                        try:
+                            browser_proc.terminate()
+                        except OSError:
+                            pass
+                    break
+        else:
+            if proc_exited and (now - launch_started) >= startup_proc_timeout_s:
+                break
+            if browser_proc is None and (now - launch_started) >= startup_fallback_timeout_s:
+                break
 
-        root = tk.Tk()
-    except Exception:
-        return False
-
-    from backend.config import APP_VERSION
-    from backend.db import evaluate_setup_status
-
-    root.title("标书智检 BidGuard")
-    root.geometry("392x186")
-    root.resizable(False, False)
-
-    ico_path = _resolve_icon_path()
-    if sys.platform == "win32" and ico_path is not None:
-        try:
-            root.iconbitmap(str(ico_path))
-        except Exception:
-            pass
-
-    def shutdown() -> None:
-        server.should_exit = True
-        try:
-            root.destroy()
-        except Exception:
-            pass
-
-    root.protocol("WM_DELETE_WINDOW", shutdown)
-
-    frame = ttk.Frame(root, padding=16)
-    frame.pack(fill=tk.BOTH, expand=True)
-
-    title_font = ("Microsoft YaHei UI", 11, "bold") if sys.platform == "win32" else ("", 13, "bold")
-    title_lbl = ttk.Label(frame, text=f"标书智检 BidGuard  v{APP_VERSION}", font=title_font)
-    title_lbl.pack(anchor=tk.W)
-
-    is_configured = evaluate_setup_status().is_configured
-    status_text = (
-        f"● 运行中  {url}"
-        if is_configured
-        else f"● 运行中（待完成 API 与模型配置）  {url}"
-    )
-    status_lbl = ttk.Label(
-        frame,
-        text=status_text,
-        foreground="#15803D" if is_configured else "#B45309",
-    )
-    status_lbl.pack(anchor=tk.W, pady=(6, 14))
-
-    btn_row1 = ttk.Frame(frame)
-    btn_row1.pack(fill=tk.X, pady=(0, 8))
-    ttk.Button(btn_row1, text="打开工作台", command=lambda: open_workbench_window(url, True)).pack(
-        side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4)
-    )
-    ttk.Button(btn_row1, text="浏览器打开", command=lambda: open_workbench_window(url, False)).pack(
-        side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0)
-    )
-
-    btn_row2 = ttk.Frame(frame)
-    btn_row2.pack(fill=tk.X)
-    ttk.Button(btn_row2, text="数据目录", command=lambda: _open_directory(data_dir)).pack(
-        side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4)
-    )
-    ttk.Button(btn_row2, text="退出服务", command=shutdown).pack(
-        side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0)
-    )
-
-    root.mainloop()
-    return True
+        time.sleep(poll_interval_s)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -420,7 +480,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=8000, help="首选监听端口（默认 8000）")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开窗口")
-    parser.add_argument("--headless", action="store_true", help="无控制窗口，仅后台运行服务")
+    parser.add_argument("--headless", action="store_true", help="纯后台服务模式（不随窗口关闭退出）")
     parser.add_argument("--self-test", action="store_true", help="执行打包自检后自动退出")
     parser.add_argument("--self-test-out", default="", help="自检 JSON 结果输出路径")
     return parser.parse_args(argv)
@@ -436,32 +496,45 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return _run_self_test(args.self_test_out)
 
+    from backend.config import DATA_DIR, ensure_data_dirs
+    from backend.main import get_client_lifecycle_snapshot, signal_lifecycle_shutdown
+
+    ensure_data_dirs()
+    profile_dir = _prepare_app_profile_dir(DATA_DIR)
+
     host = args.host
     existing_url = _find_running_instance_url(host, args.port)
     if existing_url:
         if not args.no_browser:
-            open_workbench_window(existing_url, app_mode=True)
+            if not _focus_existing_workbench_window("标书智检"):
+                open_workbench_window(existing_url, app_mode=True, profile_dir=profile_dir)
         return 0
 
     port = find_available_port(host, preferred=args.port)
     url = f"http://{host}:{port}"
     server, thread = _start_uvicorn_thread(host, port)
+    browser_proc: subprocess.Popen[Any] | None = None
     try:
         _wait_for_health(host, port, thread, timeout_s=20.0)
         _write_runtime_state(host, port, url)
+
         if not args.no_browser:
-            open_workbench_window(url, app_mode=True)
+            browser_proc = open_workbench_window(url, app_mode=True, profile_dir=profile_dir)
 
-        from backend.config import DATA_DIR, ensure_data_dirs
-
-        ensure_data_dirs()
-        launched_gui = False if args.headless else _run_controller_window(url, DATA_DIR, server)
-        if not launched_gui:
+        if args.headless or args.no_browser:
             while not server.should_exit and thread.is_alive():
                 time.sleep(0.3)
+        else:
+            _wait_for_app_exit(
+                server=server,
+                thread=thread,
+                browser_proc=browser_proc,
+                get_lifecycle_snapshot=get_client_lifecycle_snapshot,
+            )
     except KeyboardInterrupt:
         pass
     finally:
+        signal_lifecycle_shutdown()
         _clear_runtime_state()
         server.should_exit = True
         if thread.is_alive():

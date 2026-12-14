@@ -14,7 +14,7 @@
 AppId={{8E2D7A4C-5B1F-49E3-9F60-4B1C8D2A7E91}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName={#AppFullName} {#AppVersion}
+AppVerName={#AppFullName} v{#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={localappdata}\Programs\BidGuard
 DefaultGroupName={#AppName}
@@ -28,10 +28,10 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 #endif
 OutputDir=..\release
-OutputBaseFilename=BidGuard-Setup-x64
+OutputBaseFilename=BidGuard-v{#AppVersion}-Setup-x64
 SetupIconFile=..\build\bidguard.ico
 UninstallDisplayIcon={app}\{#AppExeName}
-UninstallDisplayName={#AppFullName}
+UninstallDisplayName={#AppFullName} v{#AppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -42,9 +42,9 @@ RestartApplications=no
 Name: "default"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-SetupWindowTitle=安装 — {#AppFullName}
-WelcomeLabel1=欢迎使用 {#AppFullName} 安装向导
-WelcomeLabel2=本程序将在您的计算机上安装 {#AppFullName} {#AppVersion}。%n%n软件已内置全部运行环境（免安装 Python / Node.js）。首次打开时将引导您填写自己的大模型 API 并完成模型选择配置。%n%n点击“下一步”继续安装。
+SetupWindowTitle=安装 — {#AppFullName} v{#AppVersion}
+WelcomeLabel1=欢迎使用 {#AppFullName} v{#AppVersion} 安装向导
+WelcomeLabel2=本程序将在您的计算机上安装 {#AppFullName} v{#AppVersion}。%n%n软件已内置全部运行环境（免安装 Python / Node.js）。打开即呈现单一桌面应用窗口，首次启动将引导您填写自己的大模型 API 并完成模型选择配置。%n%n点击“下一步”继续安装。
 ButtonNext=下一步(&N) >
 ButtonBack=< 上一步(&B)
 ButtonCancel=取消

@@ -5,7 +5,7 @@
 - **当前版本**：`v0.8.0`
 - **主干分支**：`main`
 - **远端仓库**：`https://github.com/artxom/BidCheck.git`
-- **技术栈**：Python 3.11+ / FastAPI / SQLite (WAL) / lxml / PyMuPDF / AsyncOpenAI + React 19 / TypeScript / Vite 6 / Tailwind CSS v4 + PyInstaller (`--onedir`) + Inno Setup 6 (`BidGuard-Setup-x64.exe`) & GitHub Actions Windows CI
+- **技术栈**：Python 3.11+ / FastAPI / SQLite (WAL) / lxml / PyMuPDF / AsyncOpenAI + React 19 / TypeScript / Vite 6 / Tailwind CSS v4 + PyInstaller (`--onedir`) + Inno Setup 6 (`BidGuard-v<ver>-Setup-x64.exe`) & GitHub Actions Windows CI
 
 ---
 
@@ -57,8 +57,8 @@
 
 | 路径 | 核心职责 |
 | :--- | :--- |
-| `launcher.py` | 独立桌面启动器：Windows 无控制台流重定向、SSL `certifi` 兜底、`runtime.json` 单实例复用、Edge/Chrome `--app=` 独立窗口与带图标 `tkinter` 控制窗、CI `--self-test`（含首启配置门禁与 JPEG/WebP/PDF/DOCX 冒烟） |
-| `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health` 含 `configured` 状态）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
+| `launcher.py` | 单窗口独立桌面启动器：Windows 无控制台流重定向、SSL `certifi` 兜底、`runtime.json` 单实例复用与 Win32 置顶聚焦、隔离 `--user-data-dir` Edge/Chrome `--app=` 单一主应用窗（彻底移除独立 tkinter 后台窗口）结合 `/api/lifecycle/stream` SSE 存活监听实现关窗自动退出、CI `--self-test` |
+| `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health` 含 `configured` 状态）、单窗口桌面客户端存活 SSE（`/api/lifecycle/stream` & `/api/lifecycle/closing`）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
 | `backend/config.py` | `resolve_runtime_paths` 源码/PyInstaller `_MEIPASS`/安装版 `.installed` 多模式路径解析、8 家主流模型供应商预设、参考单价目录（`MODEL_PRICING_RULES`）、视觉能力推断（`infer_vision_capability`）与四角色定义 |
 | `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`SetupStatus`、`ChecklistItem`、`ScoringDocSummary`、`OverallScoringDimension`、`ScoringCriterionItem`、`ScoringPlan`、`ScoringSummary`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`） |
 | `backend/db.py` | SQLite WAL 连接池锁管理、强制配置就绪校验、自动增量列迁移（`scoring_doc_json` / `scoring_plan_json`）、项目 CRUD、检查项与评分项原子断点持久化、会话历史与 `token_ledger` 聚合统计 |
@@ -76,8 +76,8 @@
 | `backend/exporters/html_exporter.py` | 真同源 React + Tailwind v4 单文件交互式静态 HTML 报告导出器：内联编译产物与 `#bidguard-report-snapshot` JSON（含评分汇总、模板比对与内嵌 Excel）、`source_key` 去重并发 WebP 转码缓存、路径脱敏（含 `scoring_doc`）与防脚本注入转义 |
 | `backend/exporters/docx_exporter.py` | 使用 `python-docx` 生成正式排版 Word 核查报告（含醒目模拟评分总览、技术/总评分明细及招标 Excel 模板比对） |
 | `backend/exporters/xlsx_exporter.py` | 使用 `openpyxl` 生成多 Sheet Excel 整改销项表（条款整改、形式预警、模拟评分表、模板格式比对） |
-| `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf` / `PIL` WebP / VC++ 运行库 DLL）、`packaging/bidguard.iss`（Inno Setup 单文件中文安装程序）与一键构建 `BidGuard-Setup-x64.exe` + `BidGuard-Windows-x64.zip` |
-| `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → Inno Setup 编译 → 自动发布 `BidGuard-Setup-x64.exe` 与 `BidGuard-Windows-x64.zip` 至 GitHub Release |
+| `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf` / `PIL` WebP / VC++ 运行库 DLL，剔除 `tkinter`）、`packaging/bidguard.iss`（Inno Setup 单文件中文安装程序）与一键构建带版本号的 `BidGuard-v<ver>-Setup-x64.exe` + `BidGuard-v<ver>-Windows-x64.zip` |
+| `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → Inno Setup 编译 → 自动发布带版本号的 `BidGuard-v<ver>-Setup-x64.exe` 与 `BidGuard-v<ver>-Windows-x64.zip` 至 GitHub Release |
 | `backend/routers/*.py` | `projects.py`（8MB 流式上传、样本挂载、章节/图片预览）、`chat_stream.py`（对话、运行、SSE）、`reports.py`（导出）、`settings.py`（配置与连通性测试） |
 
 ### 2.3 前端代码模块清单
@@ -229,12 +229,12 @@ cd frontend && npm run dev
 
 ### 7.1 发布新版本并触发 Windows 自动打包（Releases）
 
-每当需要发布新版本（生成免 Python 安装的 `BidGuard-Windows-x64.zip` 下载包）时，只需在 `main` 分支创建并推送语义化版本标签：
+每当需要发布新版本（生成带版本号的 `BidGuard-v<ver>-Setup-x64.exe` 安装包与 `BidGuard-v<ver>-Windows-x64.zip` 便携包）时，只需在 `main` 分支创建并推送语义化版本标签：
 ```bash
-git tag -a v0.5.1 -m "Release v0.5.1"
-git push origin v0.5.1
+git tag -a v0.8.0 -m "Release v0.8.0"
+git push origin v0.8.0
 ```
-或在 GitHub 仓库主页 **Releases -> Draft a new release** 直接创建标签并点击 **Publish release**，GitHub Actions 将在约 3–5 分钟内自动将 `BidGuard-Windows-x64.zip` 与校验文件上传至该 Release。
+或在 GitHub 仓库主页 **Releases -> Draft a new release** 直接创建标签并点击 **Publish release**，GitHub Actions 将在约 3–5 分钟内自动将带版本号的安装包、便携包与 `.sha256` 校验文件上传至该 Release。
 
 ### 7.2 后续每次阶段迭代后的日常同步命令
 
@@ -264,6 +264,28 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 8.4 — `v0.8.0` 单一桌面应用窗口重构与带版本号安装包发布（2026-12-14）
+- **阶段目标**：消除安装版打开后同时出现“独立后台状态小窗 + 前台工作台窗”的双窗口体验，重构为打开即呈现单一桌面应用窗口且关窗自动退出本地服务；同时在 Windows 安装包、便携包文件名及安装向导中显式注明版本号，并发布 `v0.8.0` GitHub Release。
+- **核心变更内容**：
+  1. **单一桌面应用窗口与关窗自动退出闭环（`launcher.py` / `backend/main.py` / `frontend/src/App.tsx` / `packaging/bidguard.spec`）**：
+     - 彻底移除独立 `tkinter` 后台控制窗口，并在 `packaging/bidguard.spec` 中排除 `tkinter`/`_tkinter`（减小安装包体积、杜绝任何多余弹窗）；
+     - `launcher.py` 为 Edge/Chrome `--app=` 独立无框窗口创建专属隔离配置目录 `data/app_profile`（自动关闭 `background_mode` 与 `startup_boost` 并保留既有偏好），双击二次启动时在 Windows 端优先通过 Win32 API 置顶聚焦已打开的主窗口；
+     - 在 `backend/main.py` 新增 `/api/lifecycle/stream`（SSE 存活通道）与 `/api/lifecycle/closing`（`pagehide`/`beforeunload` 关闭信标），在 `frontend/src/App.tsx`（仅在线模式、离线 HTML 报告跳过）自动建立存活连接；`_wait_for_app_exit` 结合隔离浏览器进程状态与 SSE 存活状态实现：最小化长期常驻、刷新（`F5`/`Ctrl+R`）与休眠唤醒容错不误退、关闭唯一主应用窗口即自动安全退出服务与残留辅助进程。
+  2. **安装包与发布制品全链路注明版本号（`packaging/bidguard.iss` / `scripts/build_windows.ps1` / `.github/workflows/release.yml`）**：
+     - Inno Setup 输出改为 `BidGuard-v{#AppVersion}-Setup-x64.exe`（安装向导标题、欢迎页、卸载列表均标注 `v{#AppVersion}`），绿色便携包同步改为 `BidGuard-v<ver>-Windows-x64.zip` 及对应 `.sha256`；
+     - `scripts/build_windows.ps1` 与 `.github/workflows/release.yml` 自动从 `backend/config.py` 读取 `APP_VERSION` 构造并校验带版本号制品后上传 GitHub Release。
+- **涉及主要文件**：
+  - 后端与启动器：`launcher.py`、`backend/main.py`
+  - 前端：`frontend/src/App.tsx`
+  - 打包与发版：`packaging/bidguard.spec`、`packaging/bidguard.iss`、`scripts/build_windows.ps1`、`.github/workflows/release.yml`
+  - 测试与文档：`tests/test_ui_and_handover.py`、`README.md`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npx tsc --noEmit --noUnusedLocals --noUnusedParameters && npm run build)` 零报错通过
+  - `.venv/bin/pytest -v` **29/29** 全量自动化测试通过（新增 `test_single_window_desktop_lifecycle_and_profile_preferences` 覆盖隔离配置写入、真实 Uvicorn SSE 存活流与关闭信标、刷新重连容错及关窗退出清理，并通过 `launcher.py --self-test` 冒烟）
+  - 创建并推送 `v0.8.0` 标签触发 GitHub Actions `Release Windows App` 自动构建并发布 `BidGuard-v0.8.0-Setup-x64.exe` 与 `BidGuard-v0.8.0-Windows-x64.zip`
+
+---
 
 ### Milestone 8.3 — `v0.8.0` 二轮对抗审查加固与真机浏览器实测闭环（2026-12-14）
 - **阶段目标**：对 Milestone 8.2 实施全面对抗性代码与实机浏览器审查，修复 10 处隐蔽边界缺陷，涵盖 `\x01Ole10Native` 含点中文文件名与截断/伪造 ZIP 魔数逃逸、多 Sheet 同表头副本防误匹配、`报价评分标准`/`技术响应评分表` 及「分数/打分细则」评分簿误判、单表已加权明细评分尺度失真、`综合评分表` 双倍计分、`Sheet3` 污染技术维度、非合并单元格权重延续行断裂、`proj.target_lot` 重规划优先级倒挂、以及已完成项目重规划后旧报告态残留问题，并补齐 Headless Microsoft Edge CDP 实测闭环。

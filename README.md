@@ -22,15 +22,15 @@
 ### 方式一：Windows 零依赖独立桌面版（推荐终端用户）
 
 **无需安装 Python、Node.js 或 VC++ 运行库**：
-- **单文件安装版（推荐）**：在 GitHub 右侧 **Releases** 下载 `BidGuard-Setup-x64.exe`，双击按向导安装（无需管理员权限），安装完毕自动创建桌面快捷方式并启动；
-- **绿色便携版**：下载 `BidGuard-Windows-x64.zip` 完整解压至任意本地目录，双击 **`BidGuard.exe`** 直接运行。
+- **单文件安装版（推荐）**：在 GitHub 右侧 **Releases** 下载带版本号的安装包 `BidGuard-v0.8.0-Setup-x64.exe`，双击按向导安装（无需管理员权限），安装完毕打开即呈现单一桌面应用窗口（无独立后台控制窗，关闭主窗口即自动安全退出）；
+- **绿色便携版**：下载 `BidGuard-v0.8.0-Windows-x64.zip` 完整解压至任意本地目录，双击 **`BidGuard.exe`** 直接运行。
 
 **首次启动配置流程（必填）**：
 1. 软件打开后将自动进入初始化配置向导（未完成配置前无法进入主工作台）；
 2. **第一步「配置 API」**：选择大模型供应商（或自定义 OpenAI 兼容网关），填写自己的 `Base URL` 与 `API Key`，支持一键拉取模型列表与连通性测试；
 3. **第二步「选择模型」**：为主控规划、文本核查、视觉验图（可选）及报告总装绑定模型后，点击「完成配置并进入工作台」即可使用（配置保存在本地数据库，后续启动自动免重配）。
 
-> 如需在本地 Windows 环境自行打包：`pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1`，将在 `release/` 下生成 `BidGuard-Setup-x64.exe` 与 `BidGuard-Windows-x64.zip`。推送 `v*` 标签（如 `git tag -a v0.7.0 -m "Release v0.7.0" && git push origin v0.7.0`）即可触发 GitHub Actions 自动编译测试并发布至 Releases。
+> 如需在本地 Windows 环境自行打包：`pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1`，将在 `release/` 下生成带版本号的 `BidGuard-v0.8.0-Setup-x64.exe` 与 `BidGuard-v0.8.0-Windows-x64.zip`。推送 `v*` 标签（如 `git tag -a v0.8.0 -m "Release v0.8.0" && git push origin v0.8.0`）即可触发 GitHub Actions 自动编译测试并发布至 Releases。
 
 ### 方式二：macOS / Linux 源码一键启动
 
