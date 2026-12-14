@@ -40,6 +40,12 @@ from backend.parsers.indexer import (  # noqa: E402
     build_tender_digest,
     parse_and_cache_document,
 )
+from backend.parsers.models import (  # noqa: E402
+    DocumentAST,
+    EmbeddedSpreadsheet,
+    SectionNode,
+    TableBlock,
+)
 from backend.parsers.template_comparator import compare_embedded_excel_formats  # noqa: E402
 from backend.schemas import (  # noqa: E402
     OverallScoringDimension,
@@ -1036,3 +1042,360 @@ def test_sqlite_v070_migration_and_frontend_scoring_ui_bundle(tmp_path: Path) ->
         "内嵌 Excel：",
     ):
         assert expected in js_text
+
+
+def test_ole2_non_excel_rejection_windows_path_sanitization_and_uncached_formulas() -> None:
+    from backend.parsers.excel_parser import _unwrap_ole10_native, is_likely_spreadsheet_bytes
+
+    # 1. Non-Excel .docx wrapped inside an OLE2 Package stream must NOT be misclassified as Excel
+    fake_docx = io.BytesIO()
+    with zipfile.ZipFile(fake_docx, "w") as zf:
+        zf.writestr("word/document.xml", "<w:document/>")
+    ole_docx = _build_minimal_ole2_cfb({"Package": fake_docx.getvalue()})
+    assert is_likely_spreadsheet_bytes(ole_docx, "oleObject1.bin") is False
+    parsed_non_xls = parse_excel_bytes(ole_docx, "oleObject1.bin")
+    assert not parsed_non_xls.sheets and parsed_non_xls.parse_error
+
+    # 2. Case-insensitive OLE2 stream name ("PACKAGE") with real .xlsx must parse cleanly
+    valid_xlsx = _make_xlsx_bytes({"报价表": [["序号", "名称", "合价"], [1, "平台", 100]]})
+    ole_upper = _build_minimal_ole2_cfb({"PACKAGE": valid_xlsx})
+    assert is_likely_spreadsheet_bytes(ole_upper, "oleObject2.bin") is True
+    parsed_upper = parse_excel_bytes(ole_upper, "oleObject2.bin")
+    assert len(parsed_upper.sheets) == 1 and not parsed_upper.parse_error
+
+    # 3. Windows backslash path in Ole10Native must be stripped to basename on POSIX
+    ole10 = _build_ole10_native_stream(r"C:\Users\alice\Desktop\报价表模板.xlsx", valid_xlsx)
+    unwrapped = _unwrap_ole10_native(ole10)
+    assert unwrapped is not None and unwrapped[0] == "报价表模板.xlsx"
+    parsed_win = parse_excel_bytes(_build_minimal_ole2_cfb({"\x01Ole10Native": ole10}), "oleObject3.bin")
+    assert parsed_win.filename == "报价表模板.xlsx"
+
+    # 4. Uncached formula cells (=B2*C2, =SUM(...)) must be evaluated instead of reading empty
+    wb_f = Workbook()
+    ws_f = wb_f.active
+    assert ws_f is not None
+    ws_f.title = "总评分表"
+    ws_f.append(["评分维度", "权重", "原始满分", "加权满分"])
+    ws_f.append(["技术评分", 0.5, 100, "=B2*C2"])
+    ws_f.append(["报价评分", 0.3, 100, "=B3*C3"])
+    ws_f.append(["POC演示", 0.2, 100, "=B4*C4"])
+    ws_f.append(["合计", "=SUM(B2:B4)", "", "=SUM(D2:D4)"])
+    for coord in ("B2", "B3", "B4", "B5"):
+        ws_f[coord].number_format = "0%"
+    buf_f = io.BytesIO()
+    wb_f.save(buf_f)
+    parsed_f = parse_excel_bytes(buf_f.getvalue(), "formula_score.xlsx")
+    rows = parsed_f.sheets[0].rows
+    assert rows[1][3] == "50" and rows[2][3] == "30" and rows[3][3] == "20"
+    assert rows[4][1] == "100%" and rows[4][3] == "100"
+
+    # 5. Filled summary (合计) row must not trigger false-positive empty_cells
+    filled_xlsx = _make_xlsx_bytes(
+        {
+            "报价表": [
+                ["序号", "分项名称", "数量", "单价", "合价", "备注"],
+                [1, "平台建设", 1, 100000, 100000, ""],
+                ["合计", "", "", "", 100000, ""],
+            ]
+        }
+    )
+    parsed_filled = parse_excel_bytes(filled_xlsx, "filled_price.xlsx")
+    assert parsed_filled.sheets[0].empty_cells == []
+
+
+def test_duplicate_headers_two_tier_merged_headers_and_parse_error_template_comparison() -> None:
+    from backend.parsers.models import EmbeddedSpreadsheet
+
+    # 1. Duplicate sub-headers (单价/合价 repeated) on identical tables must NOT false-alarm column_order_mismatch
+    dup_xlsx = _make_xlsx_bytes(
+        {
+            "分项报价表": [
+                ["序号", "名称", "单价", "合价", "单价", "合价", "备注"],
+                [1, "大模型平台", "", "", "", "", ""],
+            ]
+        }
+    )
+    xls_dup = parse_excel_bytes(dup_xlsx, "报价表模板.xlsx", section_id="sec_0001", breadcrumb="报价模板")
+    t_ast = DocumentAST(
+        doc_id="t_dup", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender",
+        embedded_spreadsheets=[xls_dup],
+    )
+    r_tbl_ok = TableBlock(
+        table_id="tbl_1", section_id="sec_0001", row_count=2, col_count=7,
+        headers=["序号", "名称", "单价", "合价", "单价", "合价", "备注"],
+        rows=[
+            ["序号", "名称", "单价", "合价", "单价", "合价", "备注"],
+            ["1", "大模型平台", "100", "100", "113", "113", ""],
+        ],
+    )
+    r_ast_ok = DocumentAST(
+        doc_id="r_ok", filename="r.docx", source_path="r.docx", file_type="docx", doc_role="response",
+        sections=[SectionNode(section_id="sec_0001", title="分项报价表", breadcrumb="分项报价表", tables=[r_tbl_ok])],
+    )
+    comps_ok, _ = compare_embedded_excel_formats(t_ast, r_ast_ok)
+    assert comps_ok[0].status == "consistent" and not comps_ok[0].diffs
+
+    # Deleting one duplicate 单价 column MUST be caught as missing_columns
+    r_tbl_del = TableBlock(
+        table_id="tbl_2", section_id="sec_0001", row_count=2, col_count=6,
+        headers=["序号", "名称", "单价", "合价", "合价", "备注"],
+        rows=[
+            ["序号", "名称", "单价", "合价", "合价", "备注"],
+            ["1", "大模型平台", "100", "100", "113", ""],
+        ],
+    )
+    r_ast_del = DocumentAST(
+        doc_id="r_del", filename="r.docx", source_path="r.docx", file_type="docx", doc_role="response",
+        sections=[SectionNode(section_id="sec_0001", title="分项报价表", breadcrumb="分项报价表", tables=[r_tbl_del])],
+    )
+    comps_del, _ = compare_embedded_excel_formats(t_ast, r_ast_del)
+    assert comps_del[0].status == "inconsistent"
+    assert any(d.diff_type == "missing_columns" and "单价" in d.message for d in comps_del[0].diffs)
+
+    # 2. 2-tier merged parent group headers compose cleanly across both Excel & Word
+    wb_2t = Workbook()
+    ws_2t = wb_2t.active
+    assert ws_2t is not None
+    ws_2t.title = "分项报价表"
+    ws_2t.append(["序号", "名称", "不含税报价(元)", "", "含税报价(元)", "", "备注"])
+    ws_2t.append(["", "", "单价", "合价", "单价", "合价", ""])
+    ws_2t.merge_cells("A1:A2")
+    ws_2t.merge_cells("B1:B2")
+    ws_2t.merge_cells("C1:D1")
+    ws_2t.merge_cells("E1:F1")
+    ws_2t.merge_cells("G1:G2")
+    ws_2t.append([1, "平台建设", 100, 100, 113, 113, ""])
+    buf_2t = io.BytesIO()
+    wb_2t.save(buf_2t)
+    xls_2t = parse_excel_bytes(buf_2t.getvalue(), "双层表头报价表.xlsx")
+    sh_2t = xls_2t.sheets[0]
+    assert sh_2t.header_row_idx == 1
+    assert sh_2t.headers == [
+        "序号", "名称", "不含税报价(元)-单价", "不含税报价(元)-合价", "含税报价(元)-单价", "含税报价(元)-合价", "备注"
+    ]
+    t_ast_2t = DocumentAST(
+        doc_id="t2t", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender",
+        embedded_spreadsheets=[xls_2t],
+    )
+    r_tbl_2t = TableBlock(
+        table_id="t1", section_id="sec_0001", row_count=3, col_count=7, headers=sh_2t.rows[0], rows=sh_2t.rows
+    )
+    r_ast_2t = DocumentAST(
+        doc_id="r2t", filename="r.docx", source_path="r.docx", file_type="docx", doc_role="response",
+        sections=[SectionNode(section_id="sec_0001", title="分项报价表", breadcrumb="分项报价表", tables=[r_tbl_2t])],
+    )
+    comps_2t, _ = compare_embedded_excel_formats(t_ast_2t, r_ast_2t)
+    assert comps_2t[0].status == "consistent" and not comps_2t[0].diffs
+
+    # 3. Unparseable embedded Excel surfaces as a visible warning instead of silent skip; target_lot filters other lots
+    broken_xls = EmbeddedSpreadsheet(
+        attachment_id="xls_broken", filename="加密报价表.xls", file_ext=".xls",
+        breadcrumb="C标段附件", sheets=[], parse_error="工作簿受密码保护",
+    )
+    other_lot_xls = parse_excel_bytes(dup_xlsx, "A标段报价表.xlsx", attachment_id="xls_other", breadcrumb="A标段报价模板")
+    t_ast_mix = DocumentAST(
+        doc_id="t_mix", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender",
+        detected_lots=["A标段：反洗钱", "C标段：风控"],
+        embedded_spreadsheets=[broken_xls, other_lot_xls],
+    )
+    comps_mix, finds_mix = compare_embedded_excel_formats(t_ast_mix, r_ast_ok, target_lot="C")
+    assert len(comps_mix) == 1 and comps_mix[0].tender_filename == "加密报价表.xls"
+    assert len(finds_mix) == 1 and "加密报价表.xls" in finds_mix[0].title
+
+
+def test_weighted_scoring_no_double_weighting_and_header_mapping_edge_cases() -> None:
+    from backend.agents.scoring_engine import (
+        _build_plan_from_uploaded_workbook_fallback,
+        _extract_rows_from_table_grid,
+        _normalize_llm_scoring_plan,
+        extract_tender_scoring_candidates,
+    )
+
+    dummy_tender = DocumentAST(
+        doc_id="t0", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender"
+    )
+
+    # 1. Column order [评分维度, 权重, 原始满分, 说明] must extract dimension name, NOT "50%"
+    grid = [
+        ["评分维度", "权重", "原始满分", "说明"],
+        ["技术评分", "50%", "100", "技术标"],
+        ["报价评分", "30%", "100", "低价优先"],
+        ["POC演示", "20%", "100", "现场演示"],
+    ]
+    extracted = _extract_rows_from_table_grid(grid[0], grid, 0, "总评分表")
+    assert [r["title"] for r in extracted] == ["技术评分", "报价评分", "POC演示"]
+
+    # 2. Dual-sheet Excel with already-weighted scores [50%/50, 30%/30, 20%/20] must total 100 (NOT 38!)
+    dual_already_weighted = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评分项", "权重", "分值", "说明"],
+                ["技术评分", "50%", 50, "详见技术评分表"],
+                ["报价评分", "30%", 30, "基准价法"],
+                ["POC演示", "20%", 20, "现场测试"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["架构设计", "系统架构", 60, "架构合理"],
+                ["实施保障", "实施计划", 40, "计划详实"],
+            ],
+        }
+    )
+    p_aw = _build_plan_from_uploaded_workbook_fallback(
+        parse_excel_bytes(dual_already_weighted, "s1.xlsx"), dummy_tender
+    )
+    assert p_aw.scoring_mode == "weighted" and p_aw.total_max_score == 100.0
+    assert [d.weighted_max_score for d in p_aw.overall_dimensions] == [50.0, 30.0, 20.0]
+
+    # 3. Dual-sheet Excel with weight-only 总评分表 [50%, 30%, 20%] must also total 100 (NOT 38!)
+    dual_weight_only = _make_xlsx_bytes(
+        {
+            "总评分表": [
+                ["评分项", "权重", "说明"],
+                ["技术评分", "50%", "详见技术评分表"],
+                ["报价评分", "30%", "基准价法"],
+                ["POC演示", "20%", "现场测试"],
+            ],
+            "技术评分表": [
+                ["一级指标", "二级指标", "分值", "评分细则"],
+                ["架构设计", "系统架构", 60, "架构合理"],
+                ["实施保障", "实施计划", 40, "计划详实"],
+            ],
+        }
+    )
+    p_wo = _build_plan_from_uploaded_workbook_fallback(
+        parse_excel_bytes(dual_weight_only, "s2.xlsx"), dummy_tender
+    )
+    assert p_wo.scoring_mode == "weighted" and p_wo.total_max_score == 100.0
+    assert [d.weighted_max_score for d in p_wo.overall_dimensions] == [50.0, 30.0, 20.0]
+
+    # 4. _normalize_llm_scoring_plan must avoid double-weighting when weighted_max_score is omitted
+    p_llm = _normalize_llm_scoring_plan(
+        {
+            "source": "uploaded_excel",
+            "scoring_mode": "weighted",
+            "overall_dimensions": [
+                {"dim_id": "DIM-TECH", "name": "技术评分", "dim_type": "technical", "raw_max_score": 50, "weight": 0.5},
+                {"dim_id": "DIM-PRICE", "name": "报价评分", "dim_type": "price", "raw_max_score": 30, "weight": 0.3},
+                {"dim_id": "DIM-POC", "name": "POC演示", "dim_type": "poc", "raw_max_score": 20, "weight": 0.2},
+            ],
+            "technical_criteria": [
+                {"dimension_id": "DIM-TECH", "category": "架构", "title": "架构设计", "max_score": 100, "scoring_rules": "架构"}
+            ],
+            "overall_criteria": [
+                {"dimension_id": "DIM-PRICE", "dim_type": "price", "category": "报价", "title": "报价", "max_score": 100, "scoring_rules": "报价"},
+                {"dimension_id": "DIM-POC", "dim_type": "poc", "category": "POC", "title": "POC", "max_score": 100, "scoring_rules": "POC"},
+            ],
+        }
+    )
+    assert p_llm is not None and p_llm.total_max_score == 100.0
+    assert [d.weighted_max_score for d in p_llm.overall_dimensions] == [50.0, 30.0, 20.0]
+
+    # 5. Word scoring table with merged title row in row 0 must still be detected and extracted
+    banner_tbl = TableBlock(
+        table_id="tbl_b1", section_id="sec_0001", row_count=4, col_count=4,
+        headers=["C标段综合评分表"] * 4,
+        rows=[
+            ["C标段综合评分表"] * 4,
+            ["一级指标", "二级指标", "分值", "评分细则"],
+            ["技术评分", "架构设计", "60", "架构合理"],
+            ["报价评分", "投标报价", "40", "低价基准"],
+        ],
+    )
+    t_banner = DocumentAST(
+        doc_id="tb", filename="t.docx", source_path="t.docx", file_type="docx", doc_role="tender",
+        sections=[SectionNode(section_id="sec_0001", title="评标办法", breadcrumb="第二章 评标办法", tables=[banner_tbl])],
+    )
+    _, has_exp, det_rows = extract_tender_scoring_candidates(t_banner)
+    assert has_exp and len(det_rows) == 2
+
+    # 6. aggregate_scoring_summary must treat estimated+None as not_evaluable rather than 0 points
+    plan_est_none = ScoringPlan(
+        source="industry_convention",
+        scoring_mode="weighted",
+        total_max_score=100.0,
+        technical_max_score=100.0,
+        overall_dimensions=[
+            OverallScoringDimension(dim_id="T", name="技术评分", dim_type="technical", raw_max_score=100, weight=0.7, weighted_max_score=70, linked_table="technical"),
+            OverallScoringDimension(dim_id="P", name="POC演示", dim_type="poc", raw_max_score=100, weight=0.3, weighted_max_score=30, linked_table="overall"),
+        ],
+        criteria=[
+            ScoringCriterionItem(criterion_id="T1", table_type="technical", dimension_id="T", dim_type="technical", title="方案", max_score=100, score_status="scored", awarded_score=90),
+            ScoringCriterionItem(criterion_id="O1", table_type="overall", dimension_id="P", dim_type="poc", title="POC", max_score=100, score_status="estimated", awarded_score=None),
+        ],
+    )
+    summ = aggregate_scoring_summary(plan_est_none)
+    assert summ.grade_label == "优秀"
+    assert summ.dimension_summaries[1].status == "not_evaluable"
+
+
+def test_divided_scoring_lot_filtered_tender_retrieval_and_score_parsing() -> None:
+    from backend.agents.scoring_engine import (
+        _build_plan_from_det_rows,
+        _build_tender_search_terms,
+        _get_tender_scoring_section_ids,
+        _parse_awarded_score,
+        extract_tender_scoring_candidates,
+    )
+    from backend.parsers.indexer import SectionRetriever, build_lot_excluded_section_ids
+
+    # 1. Percentage & string score parsing
+    assert _parse_awarded_score("80%", 20.0) == 16.0
+    assert _parse_awarded_score("14.5分", 20.0) == 14.5
+    assert _parse_awarded_score(None, 20.0) is None
+
+    # 2. Multi-lot synthetic tender AST (always runs even if workspace docx absent)
+    syn_tender = DocumentAST(
+        doc_id="syn_t", filename="multi_lot.docx", source_path="multi_lot.docx", file_type="docx", doc_role="tender",
+        detected_lots=["A标段：反洗钱助手", "C标段：风控助手"],
+        sections=[
+            SectionNode(section_id="sec_0001", title="A标段：反洗钱助手", breadcrumb="第二章 评标方法 > A标段：反洗钱助手", paragraphs=["功能需求响应情况 20分"]),
+            SectionNode(section_id="sec_0002", title="C标段：风控助手", breadcrumb="第二章 评标方法 > C标段：风控助手", paragraphs=["功能需求响应情况 20分"]),
+            SectionNode(section_id="sec_0003", title="A标段：反洗钱助手", breadcrumb="第三章 采购需求 > 五、功能需求 > A标段：反洗钱助手", paragraphs=["反洗钱功能需求清单"]),
+            SectionNode(section_id="sec_0004", title="C标段：风控助手", breadcrumb="第三章 采购需求 > 五、功能需求 > C标段：风控助手", paragraphs=["风控报告生成功能需求清单"]),
+            SectionNode(section_id="sec_0005", title="免费维保服务要求", breadcrumb="第三章 采购需求 > 八、免费维保服务要求", paragraphs=["免费维保期三年，7x24小时响应"]),
+            SectionNode(section_id="sec_0006", title="售后服务承诺（样例）", breadcrumb="第五章 合同格式 > 售后服务承诺（样例）", paragraphs=["合同样例"]),
+        ],
+    )
+    retr = SectionRetriever(syn_tender)
+    excl = build_lot_excluded_section_ids(syn_tender, "C", skip_contract=True)
+    deprio = _get_tender_scoring_section_ids(syn_tender)
+
+    c_func = ScoringCriterionItem(criterion_id="SC-T01", title="功能需求响应情况", max_score=20, search_keywords=["功能需求响应情况"])
+    q1, k1 = _build_tender_search_terms(c_func)
+    h1 = retr.search(q1, keywords=k1, top_k=3, exclude_section_ids=excl, deprioritize_section_ids=deprio, boost_markers=["C标段", "采购需求"])
+    assert all("A标段" not in h.breadcrumb for h in h1)
+    assert h1[0].section_id == "sec_0004"
+
+    c_maint = ScoringCriterionItem(criterion_id="SC-T02", title="售后服务", max_score=10, search_keywords=["售后服务"])
+    q2, k2 = _build_tender_search_terms(c_maint)
+    h2 = retr.search(q2, keywords=k2, top_k=3, exclude_section_ids=excl, deprioritize_section_ids=deprio, boost_markers=["C标段", "采购需求"])
+    assert all("第五章" not in h.breadcrumb for h in h2)
+    assert h2[0].section_id == "sec_0005"
+
+    # 3. Also assert ZERO cross-lot leakage on the real workspace 4-lot tender if present
+    real_tender = Path("广西北部湾银行大模型应用场景项目（20261009）竞争性磋商采购文件-发布.docx")
+    if real_tender.exists():
+        t_ast = parse_and_cache_document(real_tender, "tender", "test_real_multi_lot_t")
+        _, has_exp, det_rows = extract_tender_scoring_candidates(t_ast, target_lot="C")
+        assert has_exp and len(det_rows) >= 8
+        plan = _build_plan_from_det_rows(det_rows, "tender_extracted", "real")
+        r_real = SectionRetriever(t_ast)
+        excl_real = build_lot_excluded_section_ids(t_ast, "C", skip_contract=True)
+        deprio_real = _get_tender_scoring_section_ids(t_ast)
+        for crit in plan.criteria:
+            qq, kk = _build_tender_search_terms(crit)
+            hits = r_real.search(
+                qq, keywords=kk, top_k=5,
+                exclude_section_ids=excl_real, deprioritize_section_ids=deprio_real,
+                boost_markers=["C标段", "标段C", "采购需求"],
+            )
+            assert all(not any(bad in h.breadcrumb for bad in ("A标段", "B标段", "D标段", "第五章")) for h in hits), (
+                f"Cross-lot/contract leak for {crit.title}: {[h.breadcrumb for h in hits]}"
+            )
+            if "功能需求" in crit.title and "非功能" not in crit.title:
+                assert any("第三章" in h.breadcrumb and "C标段" in h.breadcrumb for h in hits)
+            if "售后" in crit.title:
+                assert any("免费维保" in h.breadcrumb for h in hits)
+            if "报价" in crit.title:
+                assert any("投标报价要求" in h.breadcrumb for h in hits)

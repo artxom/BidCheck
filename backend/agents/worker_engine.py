@@ -284,6 +284,7 @@ async def _inspect_single_item(
         item.run_status = "failed"
         item.conclusion = f"检查执行异常：{str(exc)[:160]}"
         item.duration_ms = int(elapsed_sec * 1000)
+        EVENT_BUS.record_item_finished(project_id, elapsed_sec)
         upsert_checklist_item(project_id, item)
         await EVENT_BUS.emit(project_id, "item_updated", item.model_dump())
         return item
@@ -303,7 +304,13 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
         parse_and_cache_document, tender_ast_path, "tender", proj.tender_doc.doc_id
     )
     response_ast = await asyncio.to_thread(
-        parse_and_cache_document, resp_ast_path, "response", proj.response_doc.doc_id, tender_ast
+        parse_and_cache_document,
+        resp_ast_path,
+        "response",
+        proj.response_doc.doc_id,
+        tender_ast,
+        False,
+        proj.target_lot or None,
     )
 
     enabled_items = [it for it in proj.checklist if it.enabled]
@@ -403,6 +410,7 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
             response_retriever=retriever,
             response_outline=outline_brief,
             det_by_sec=det_by_sec,
+            target_lot=proj.target_lot or None,
         )
         await _bump_progress()
 

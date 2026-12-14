@@ -15,7 +15,12 @@ from backend.llm.prompts import (
     SCORING_WORKER_SYSTEM_PROMPT,
     VISION_WORKER_SYSTEM_PROMPT,
 )
-from backend.parsers.indexer import SectionRetriever, extract_media_jpeg
+from backend.parsers.excel_parser import detect_effective_headers
+from backend.parsers.indexer import (
+    SectionRetriever,
+    build_lot_excluded_section_ids,
+    extract_media_jpeg,
+)
 from backend.parsers.models import (
     DeterministicFinding,
     DocumentAST,
@@ -86,6 +91,26 @@ def _parse_float(val: Any) -> float | None:
     return None
 
 
+def _parse_awarded_score(val: Any, max_score: float) -> float | None:
+    """Parse LLM awarded_score handling numbers, '15分', and percentage strings like '80%'."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", s)
+    if m_pct:
+        return (float(m_pct.group(1)) / 100.0) * max_score
+    m_num = re.search(r"(-?\d+(?:\.\d+)?)", s)
+    if m_num:
+        return float(m_num.group(1))
+    return None
+
+
 def _parse_score_number(text: str) -> float | None:
     s = (text or "").strip()
     if not s:
@@ -137,23 +162,34 @@ def _extract_rows_from_table_grid(
         elif any(k in h for k in ("评分标准", "评分细则", "评审标准", "评标标准", "打分标准", "标准", "说明", "内容")):
             if rule_col == -1:
                 rule_col = idx
-        elif any(k in h for k in ("二级指标", "评分项", "评审项", "评分因素", "评审因素", "子项", "指标名称", "项目")):
+        elif any(k in h for k in ("一级指标", "评分大类", "评分维度", "评审维度", "评审类别", "类别", "分类", "维度")):
+            if cat_col == -1:
+                cat_col = idx
+        elif any(k in h for k in ("二级指标", "评分项", "评审项", "评分因素", "评审因素", "子项", "指标名称", "评分项目", "项目")):
             if title_col == -1:
                 title_col = idx
-        elif any(k in h for k in ("一级指标", "评分大类", "类别", "分类", "维度", "评分项目")) or (idx == 0 and not h):
+        elif idx == 0 and not h:
             if cat_col == -1:
                 cat_col = idx
 
     if score_col == -1 and weight_col == -1:
         return []
     if title_col == -1:
-        # Pick the column immediately before score_col if available, else col 0/1
-        if score_col > 0:
-            title_col = score_col - 1
-            if cat_col == title_col:
-                cat_col = -1
+        reserved = {c for c in (score_col, weight_col, rule_col) if c >= 0}
+        if cat_col >= 0 and cat_col not in reserved:
+            title_col = cat_col
+            cat_col = -1
         else:
-            title_col = 0
+            # Pick the nearest non-reserved descriptive column (never weight_col / rule_col / 序号!)
+            picked = -1
+            for ci in range(len(hdrs)):
+                if ci in reserved:
+                    continue
+                if hdrs[ci] in ("序号", "编号", "No", "NO", "ID"):
+                    continue
+                picked = ci
+                break
+            title_col = picked if picked >= 0 else 0
 
     extracted: list[dict[str, Any]] = []
     last_cat = ""
@@ -179,15 +215,16 @@ def _extract_rows_from_table_grid(
         if not title_val:
             continue
 
-        score_val: float | None = None
+        explicit_score_val: float | None = None
         if 0 <= score_col < len(r):
-            score_val = _parse_score_number(r[score_col])
+            explicit_score_val = _parse_score_number(r[score_col])
         weight_val: float | None = None
         if 0 <= weight_col < len(r):
             weight_val = _parse_float(r[weight_col])
             if weight_val is not None and weight_val > 1.0 and weight_val <= 100.0:
                 weight_val = weight_val / 100.0
 
+        score_val = explicit_score_val
         if score_val is None and weight_val is not None:
             score_val = round(weight_val * 100.0, 2)
         if score_val is None or score_val <= 0:
@@ -207,6 +244,7 @@ def _extract_rows_from_table_grid(
                 "category": re.sub(r"[（(]\s*\d+(?:\.\d+)?\s*分?\s*[)）]", "", cat_val).strip(),
                 "title": re.sub(r"[（(]\s*\d+(?:\.\d+)?\s*分?\s*[)）]", "", title_val).strip()[:40],
                 "max_score": score_val,
+                "has_explicit_score": explicit_score_val is not None,
                 "weight": weight_val,
                 "scoring_rules": rule_val[:800],
                 "tender_source": source_label,
@@ -240,13 +278,17 @@ def extract_tender_scoring_candidates(
 
         sec_matches = any(h in sec.breadcrumb for h in SCORING_SECTION_HINTS)
         table_matches = False
+        table_headers_cache: dict[str, tuple[int, list[str]]] = {}
         for tbl in sec.tables:
-            hdr_blob = " ".join(tbl.headers)
+            h_idx, eff_hdrs = detect_effective_headers(tbl.rows) if tbl.rows else (0, tbl.headers)
+            if not eff_hdrs:
+                eff_hdrs = tbl.headers
+            table_headers_cache[tbl.table_id] = (h_idx, eff_hdrs)
+            hdr_blob = " ".join(eff_hdrs)
             if ("分值" in hdr_blob or "权重" in hdr_blob or "满分" in hdr_blob) and (
                 "评分" in hdr_blob or "指标" in hdr_blob or "标准" in hdr_blob
             ):
                 table_matches = True
-                break
 
         xls_matches = False
         for xid in sec.embedded_spreadsheets:
@@ -266,8 +308,9 @@ def extract_tender_scoring_candidates(
             sec_lines.append("\n".join(sec.paragraphs)[:4000])
         for tbl in sec.tables:
             sec_lines.append(f"\n[表格 {tbl.table_id} ({tbl.row_count}行×{tbl.col_count}列)]:\n{tbl.markdown[:9000]}")
+            t_h_idx, t_eff_hdrs = table_headers_cache.get(tbl.table_id, (0, tbl.headers))
             rows_found = _extract_rows_from_table_grid(
-                tbl.headers, tbl.rows, 0, f"{sec.title[:22]} ({sec.page_label})"
+                t_eff_hdrs, tbl.rows, t_h_idx, f"{sec.title[:22]} ({sec.page_label})"
             )
             if rows_found:
                 det_rows.extend(rows_found)
@@ -541,12 +584,35 @@ def _normalize_llm_scoring_plan(
     )
     source_note = str(raw.get("source_note") or SCORING_SOURCE_LABELS[source]).strip()[:120]
 
+    # Pre-check whether LLM passed already-weighted points as raw_max_score (e.g. raw=50, weight=0.5, w_max omitted)
+    parsed_raw_dims: list[tuple[dict[str, Any], float, float | None, float]] = []
+    for d in raw_dims:
+        if not isinstance(d, dict) or not d.get("name"):
+            continue
+        rm = _parse_float(d.get("raw_max_score")) or 0.0
+        wt = _parse_float(d.get("weight"))
+        wm = _parse_float(d.get("weighted_max_score")) or 0.0
+        if wt is not None and 1.0 < wt <= 100.0:
+            if scoring_mode == "weighted" or (rm > 0 and abs(rm * (wt / 100.0) - wm) < 1.5):
+                wt = round(wt / 100.0, 4)
+            else:
+                wt = 1.0
+        parsed_raw_dims.append((d, rm, wt, wm))
+
+    weighted_rows = [(rm, wt, wm) for _, rm, wt, wm in parsed_raw_dims if wt is not None and 0 < wt < 1.0]
+    sum_w_all = sum(wt for _, wt, _ in weighted_rows)
+    sum_rm_all = sum(rm for rm, _, _ in weighted_rows)
+    raw_looks_already_weighted = (
+        len(weighted_rows) >= 2
+        and 0.85 <= sum_w_all <= 1.15
+        and 85.0 <= sum_rm_all <= 115.0
+        and all(abs(rm - wt * 100.0) <= 3.0 for rm, wt, _ in weighted_rows)
+    )
+
     # Parse overall dimensions
     dimensions: list[OverallScoringDimension] = []
     dim_by_id: dict[str, OverallScoringDimension] = {}
-    for idx, d in enumerate(raw_dims, start=1):
-        if not isinstance(d, dict) or not d.get("name"):
-            continue
+    for idx, (d, raw_max, weight, w_max) in enumerate(parsed_raw_dims, start=1):
         name = str(d.get("name")).strip()[:30]
         dim_id = str(d.get("dim_id") or f"DIM-{idx:02d}").strip()
         dt_raw = str(d.get("dim_type") or "").strip().lower()
@@ -555,21 +621,17 @@ def _normalize_llm_scoring_plan(
             if dt_raw in ("technical", "commercial", "price", "poc", "other")
             else _infer_dim_type(name, str(d.get("description") or ""))
         )
-        raw_max = _parse_float(d.get("raw_max_score")) or 0.0
-        weight = _parse_float(d.get("weight"))
-        w_max = _parse_float(d.get("weighted_max_score")) or 0.0
 
-        # Normalize percentage weights written as 50 instead of 0.50
         if weight is None:
             weight = 1.0 if scoring_mode == "direct_points" else 0.0
-        elif weight > 1.0 and weight <= 100.0:
-            if scoring_mode == "weighted" or (raw_max > 0 and abs(raw_max * (weight / 100.0) - w_max) < 1.5):
-                weight = round(weight / 100.0, 4)
-            else:
-                weight = 1.0
 
+        # Guard against double-weighting when raw_max_score is already weighted (e.g. 50 with weight 0.5)
         if w_max <= 0 and raw_max > 0:
-            w_max = round(raw_max * (weight if weight > 0 else 1.0), 2)
+            if raw_looks_already_weighted and 0 < weight < 1.0:
+                w_max = raw_max
+                raw_max = round(w_max / weight, 2)
+            else:
+                w_max = round(raw_max * (weight if weight > 0 else 1.0), 2)
         if raw_max <= 0 and w_max > 0:
             raw_max = round(w_max / weight, 2) if (0 < weight < 1.0) else w_max
         if raw_max <= 0:
@@ -721,12 +783,18 @@ def _normalize_llm_scoring_plan(
             if child_sum > 0:
                 dim.raw_max_score = child_sum
                 if scoring_mode == "direct_points":
-                    dim.weighted_max_score = child_sum
-                    dim.weight = 1.0
+                    if abs(dim.weighted_max_score - child_sum) > 0.5 and dim.weighted_max_score > 0 and dim.dim_type == "technical":
+                        # Overall table specifies a different weighted cap than technical sheet sum (e.g. 60 vs 100)
+                        dim.weight = round(dim.weighted_max_score / child_sum, 4)
+                        scoring_mode = "weighted"
+                    else:
+                        dim.weighted_max_score = child_sum
+                        dim.weight = 1.0
                 else:
-                    # Keep weighted_max_score consistent with raw_max_score * weight or preserved total weight
                     if dim.weighted_max_score <= 0:
                         dim.weighted_max_score = round(dim.raw_max_score * dim.weight, 2)
+                    elif dim.raw_max_score > 0 and abs(dim.raw_max_score * dim.weight - dim.weighted_max_score) > 0.5:
+                        dim.weight = round(dim.weighted_max_score / dim.raw_max_score, 4)
 
     # Detect actual scoring_mode accurately if any dimension uses weight < 1.0
     if any(0.01 <= d.weight < 0.999 and abs(d.raw_max_score - d.weighted_max_score) > 0.5 for d in dimensions):
@@ -779,14 +847,34 @@ def _build_plan_from_uploaded_workbook_fallback(
         t_idx = 0
         o_idx = 0
 
+        # Detect whether max_score in 总评分表 is already weighted (e.g. 50%/50, 30%/30, 20%/20 or weight-only)
+        # versus an unweighted 100-point raw base (e.g. 50%/100, 30%/100, 20%/100)
+        wt_rows = [r for r in overall_sheet_rows if r.get("weight") is not None and 0 < float(r["weight"]) < 1.0]
+        sum_wt = sum(float(r["weight"]) for r in wt_rows)
+        sum_sc = sum(float(r["max_score"]) for r in wt_rows)
+        no_explicit_scores = bool(wt_rows) and all(not r.get("has_explicit_score", True) for r in wt_rows)
+        scores_match_weighted_100 = (
+            bool(wt_rows)
+            and 0.85 <= sum_wt <= 1.15
+            and 85.0 <= sum_sc <= 115.0
+            and all(abs(float(r["max_score"]) - float(r["weight"]) * 100.0) <= 3.0 for r in wt_rows)
+        )
+        overall_scores_already_weighted = no_explicit_scores or scores_match_weighted_100
+
         for idx, row in enumerate(overall_sheet_rows, start=1):
             dtype = _infer_dim_type(row["title"], row.get("category", ""))
-            raw_max = float(row["max_score"])
+            cell_score = float(row["max_score"])
             wt = row.get("weight")
-            if wt is not None and 0 < wt < 1.0:
-                w_max = round(raw_max * wt, 2)
-                weight = round(wt, 4)
+            if wt is not None and 0 < float(wt) < 1.0:
+                weight = round(float(wt), 4)
+                if overall_scores_already_weighted:
+                    w_max = round(cell_score, 2)
+                    raw_max = 100.0
+                else:
+                    raw_max = round(cell_score, 2)
+                    w_max = round(raw_max * weight, 2)
             else:
+                raw_max = round(cell_score, 2)
                 w_max = raw_max
                 weight = 1.0
             did = f"DIM-{dtype.upper()}-{idx}" if dtype != "technical" else tech_dim_id
@@ -846,6 +934,11 @@ def _build_plan_from_uploaded_workbook_fallback(
         tech_raw_sum = round(sum(float(r["max_score"]) for r in tech_sheet_rows), 2)
         if tech_raw_sum > 0:
             tech_dim.raw_max_score = tech_raw_sum
+            # Keep weight mathematically aligned with weighted_max_score / raw_max_score
+            if abs(tech_dim.weighted_max_score - tech_raw_sum) > 0.5:
+                tech_dim.weight = round(tech_dim.weighted_max_score / tech_raw_sum, 4)
+            else:
+                tech_dim.weight = 1.0
 
         for r in tech_sheet_rows:
             t_idx += 1
@@ -869,7 +962,10 @@ def _build_plan_from_uploaded_workbook_fallback(
                 )
             )
 
-        is_weighted = any(0.01 <= d.weight < 0.999 for d in dimensions)
+        is_weighted = any(
+            0.01 <= d.weight < 0.999 and abs(d.raw_max_score - d.weighted_max_score) > 0.5
+            for d in dimensions
+        )
         total_max = round(sum(d.weighted_max_score for d in dimensions), 2) or 100.0
         return ScoringPlan(
             source="uploaded_excel",
@@ -1035,6 +1131,47 @@ def _format_sections_for_scoring(
     return "\n\n".join(blocks)[:max_chars]
 
 
+_TENDER_SYNONYM_MAP: tuple[tuple[tuple[str, ...], list[str]], ...] = (
+    (("功能需求", "业务功能", "业务契合"), ["功能需求", "系统建设"]),
+    (("非功能", "性能", "架构", "高可用", "信创"), ["非功能需求", "技术架构", "标准化", "性能"]),
+    (("售后", "维保", "运维", "质保"), ["免费维保", "维保服务", "售后服务", "运维"]),
+    (("实施团队", "项目经理", "人员"), ["项目实施要求", "实施团队", "人员配置", "驻场"]),
+    (("实施方案", "项目实施", "进度", "交付"), ["项目实施要求", "项目建设方案", "实施方案", "验收"]),
+    (("知识产权",), ["知识产权要求", "知识产权"]),
+    (("增值",), ["项目建设方案", "增值服务", "免费维保"]),
+    (("报价", "价格", "费用"), ["投标报价要求", "报价", "预算", "最高限价"]),
+    (("资质", "认证", "企业实力"), ["资格", "资质", "认证", "商务"]),
+    (("案例", "业绩", "合同"), ["业绩", "案例", "类似项目", "合同"]),
+    (("poc", "演示", "测试验证"), ["POC", "演示", "测试", "验证"]),
+)
+
+
+def _build_tender_search_terms(criterion: ScoringCriterionItem) -> tuple[str, list[str]]:
+    """Build targeted tender requirement query & keywords without echoing Chapter 2 scoring rubric text."""
+    blob = f"{criterion.category} {criterion.title}".lower()
+    expanded_kws: list[str] = list(criterion.search_keywords)
+    for triggers, syns in _TENDER_SYNONYM_MAP:
+        if any(t in blob for t in triggers):
+            for s in syns:
+                if s not in expanded_kws:
+                    expanded_kws.append(s)
+    # Strip generic suffix "响应情况" / "评价" that only exists in Chapter 2 rubric titles
+    clean_title = re.sub(r"(响应情况|评价|评分|情况)$", "", criterion.title).strip() or criterion.title
+    if clean_title not in expanded_kws:
+        expanded_kws.insert(0, clean_title)
+    query = f"{clean_title} {' '.join(expanded_kws[:6])}"
+    return query, expanded_kws[:10]
+
+
+def _get_tender_scoring_section_ids(tender_ast: DocumentAST) -> set[str]:
+    """Identify pure scoring-rubric sections (e.g. 第二章 评标方法) so requirement chapters rank above them."""
+    scoring_ids: set[str] = set()
+    for sec in tender_ast.sections:
+        if any(h in sec.breadcrumb for h in ("评标方法", "评标办法", "评定方法", "评分标准", "评分细则")):
+            scoring_ids.add(sec.section_id)
+    return scoring_ids
+
+
 async def score_single_criterion(
     project_id: str,
     criterion: ScoringCriterionItem,
@@ -1044,6 +1181,7 @@ async def score_single_criterion(
     response_retriever: SectionRetriever,
     response_outline: str,
     det_by_sec: dict[str, list[DeterministicFinding]],
+    target_lot: str | None = None,
 ) -> ScoringCriterionItem:
     """Divided Scoring Worker: retrieves corresponding content from BOTH tender & response docs and assigns a score."""
     t_start = time.perf_counter()
@@ -1053,9 +1191,23 @@ async def score_single_criterion(
         await EVENT_BUS.emit(project_id, "scoring_plan_updated", plan_snapshot.model_dump())
 
     try:
-        query_text = f"{criterion.category} {criterion.title} {criterion.scoring_rules[:180]}"
-        tender_hits = tender_retriever.search(query_text, keywords=criterion.search_keywords, top_k=4)
-        response_hits = response_retriever.search(query_text, keywords=criterion.search_keywords, top_k=6)
+        eff_lot = (target_lot or response_ast.metadata.get("target_lot") or "").strip().upper()
+        excluded_tender_ids = build_lot_excluded_section_ids(tender_ast, eff_lot or None, skip_contract=True)
+        deprio_tender_ids = _get_tender_scoring_section_ids(tender_ast)
+        boost_markers = [f"{eff_lot}标段", f"标段{eff_lot}", "采购需求"] if eff_lot else ["采购需求"]
+
+        tender_query, tender_kws = _build_tender_search_terms(criterion)
+        tender_hits = tender_retriever.search(
+            tender_query,
+            keywords=tender_kws,
+            top_k=5,
+            exclude_section_ids=excluded_tender_ids,
+            deprioritize_section_ids=deprio_tender_ids,
+            boost_markers=boost_markers,
+        )
+
+        resp_query = f"{criterion.category} {criterion.title} {criterion.scoring_rules[:180]}"
+        response_hits = response_retriever.search(resp_query, keywords=tender_kws, top_k=6)
 
         tender_ctx = _format_sections_for_scoring(tender_hits, tender_ast, max_chars=5500)
         response_ctx = _format_sections_for_scoring(response_hits, response_ast, det_by_sec=det_by_sec, max_chars=9500)
@@ -1106,10 +1258,12 @@ async def score_single_criterion(
             raw_award = res_json.get("awarded_score")
             awarded: float | None = None
             if raw_status != "not_evaluable" and raw_award is not None:
-                parsed_num = _parse_float(raw_award)
+                parsed_num = _parse_awarded_score(raw_award, criterion.max_score)
                 if parsed_num is not None:
                     awarded = round(max(0.0, min(criterion.max_score, parsed_num)), 1)
-            elif raw_status == "scored":
+            if raw_status == "estimated" and awarded is None:
+                raw_status = "not_evaluable"
+            elif raw_status == "scored" and awarded is None:
                 awarded = 0.0
 
             raw_sids = res_json.get("matched_section_ids") or []
@@ -1275,6 +1429,7 @@ async def score_single_criterion(
         criterion.score_status = "failed"
         criterion.rationale = f"评分执行异常：{str(exc)[:160]}"
         criterion.duration_ms = int(elapsed_sec * 1000)
+        EVENT_BUS.record_item_finished(project_id, elapsed_sec)
         updated_plan = update_scoring_criterion(project_id, criterion)
         if updated_plan:
             await EVENT_BUS.emit(project_id, "scoring_plan_updated", updated_plan.model_dump())
@@ -1310,8 +1465,11 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
 
         scored_children = [c for c in children if c.awarded_score is not None and c.score_status in ("scored", "estimated")]
         only_strict_scored = [c for c in children if c.awarded_score is not None and c.score_status == "scored"]
-        has_estimated = any(c.score_status == "estimated" for c in children)
-        all_not_eval = bool(children) and all(c.score_status == "not_evaluable" for c in children)
+        has_estimated = any(c.score_status == "estimated" and c.awarded_score is not None for c in children)
+        all_not_eval = bool(children) and all(
+            c.score_status == "not_evaluable" or (c.score_status == "estimated" and c.awarded_score is None)
+            for c in children
+        )
 
         raw_scored = round(sum(float(c.awarded_score or 0.0) for c in scored_children), 2)
         if raw_max > 0:
@@ -1375,9 +1533,9 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
     final_max_score = round(final_max_score or plan.total_max_score or 100.0, 1)
     final_rate = round((final_score / final_max_score) * 100.0, 1) if final_max_score > 0 else 0.0
 
-    # Grade classification based on final rate (or evaluated rate when large external portion is not_evaluable)
+    # Grade classification based on final rate (or evaluated rate when external portion is not_evaluable/partial)
     grade_basis = final_rate
-    if evaluated_max_score > 0 and any(ds.status == "not_evaluable" for ds in dim_summaries):
+    if evaluated_max_score > 0 and any(ds.status in ("not_evaluable", "partial") for ds in dim_summaries):
         grade_basis = round((evaluated_score / evaluated_max_score) * 100.0, 1)
 
     if grade_basis >= 85.0:

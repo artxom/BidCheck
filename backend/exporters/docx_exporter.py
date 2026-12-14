@@ -95,10 +95,15 @@ def build_docx_report(proj: ProjectDetail) -> Path:
                 _set_cn_font(dim_tbl.rows[0].cells[idx].paragraphs[0].add_run(text), size_pt=9.5, bold=True)
             for ds in ss.dimension_summaries:
                 rc = dim_tbl.add_row().cells
+                wt_lbl = (
+                    f"{int(round(ds.weight * 100))}%"
+                    if (ss.scoring_mode == "weighted" and ds.weight < 0.999)
+                    else "直计"
+                )
                 vals = [
                     ds.name,
                     f"{ds.raw_scored:g} / {ds.raw_max_score:g}",
-                    f"{int(round(ds.weight * 100))}%",
+                    wt_lbl,
                     f"{ds.weighted_score:g} / {ds.weighted_max_score:g}",
                     ds.note or "实评",
                 ]
@@ -133,9 +138,18 @@ def build_docx_report(proj: ProjectDetail) -> Path:
                 _set_cn_font(rc[4].paragraphs[0].add_run(detail_txt), size_pt=8.5)
         doc.add_paragraph()
 
-    # Section 1: Executive Conclusion
+    sec_num = 1
+    _cn_nums = ["一", "二", "三", "四", "五", "六", "七"]
+
+    def _next_h(title_text: str) -> str:
+        nonlocal sec_num
+        lbl = _cn_nums[sec_num - 1] if sec_num <= len(_cn_nums) else str(sec_num)
+        sec_num += 1
+        return f"{lbl}、{title_text}"
+
+    # Section: Executive Conclusion
     h1 = doc.add_paragraph()
-    _set_cn_font(h1.add_run("一、总体核查结论与统计概览"), size_pt=13.5, bold=True)
+    _set_cn_font(h1.add_run(_next_h("总体核查结论与统计概览")), size_pt=13.5, bold=True)
 
     verdict_color = (
         RGBColor(0x15, 0x80, 0x3D)
@@ -165,20 +179,20 @@ def build_docx_report(proj: ProjectDetail) -> Path:
             for idx, v in enumerate(vals):
                 _set_cn_font(row[idx].paragraphs[0].add_run(v), size_pt=9.5)
 
-    # Section 2: Priority Remediation Actions
+    # Section: Priority Remediation Actions
     if rep.priority_actions:
         doc.add_paragraph()
         h2 = doc.add_paragraph()
-        _set_cn_font(h2.add_run("二、封标前优先整改事项"), size_pt=13.5, bold=True)
+        _set_cn_font(h2.add_run(_next_h("封标前优先整改事项")), size_pt=13.5, bold=True)
         for idx, act in enumerate(rep.priority_actions, start=1):
             ap = doc.add_paragraph()
             _set_cn_font(ap.add_run(f"{idx}. {act}"), size_pt=10.5)
 
-    # Section 3: Template Format Comparison (if Tender contains embedded Excel templates)
+    # Section: Template Format Comparison (if Tender contains embedded Excel templates)
     if rep.template_comparisons:
         doc.add_paragraph()
         htpl = doc.add_paragraph()
-        _set_cn_font(htpl.add_run("招标内嵌 Excel 模板格式一致性比对"), size_pt=13.5, bold=True)
+        _set_cn_font(htpl.add_run(_next_h("招标内嵌 Excel 模板格式一致性比对")), size_pt=13.5, bold=True)
         tpl_tbl = doc.add_table(rows=1, cols=4)
         tpl_tbl.style = "Table Grid"
         for idx, text in enumerate(["招标模板附件 / Sheet", "比对结果", "投标匹配位置", "格式差异说明"]):
@@ -194,11 +208,11 @@ def build_docx_report(proj: ProjectDetail) -> Path:
             )
             _set_cn_font(rc[3].paragraphs[0].add_run(tc.summary), size_pt=9)
 
-    # Section 3: Deterministic Formal Redlines
+    # Section: Deterministic Formal Redlines
     if rep.deterministic_findings:
         doc.add_paragraph()
         h3 = doc.add_paragraph()
-        _set_cn_font(h3.add_run("三、系统固有形式与留空扫描预警"), size_pt=13.5, bold=True)
+        _set_cn_font(h3.add_run(_next_h("系统固有形式与留空扫描预警")), size_pt=13.5, bold=True)
         det_tbl = doc.add_table(rows=1, cols=4)
         det_tbl.style = "Table Grid"
         for idx, text in enumerate(["级别", "页码", "章节位置", "预警问题与说明"]):
@@ -211,10 +225,10 @@ def build_docx_report(proj: ProjectDetail) -> Path:
             _set_cn_font(rc[2].paragraphs[0].add_run(d.breadcrumb), size_pt=9)
             _set_cn_font(rc[3].paragraphs[0].add_run(f"{d.title}：{d.detail}"), size_pt=9)
 
-    # Section 4: Clause-by-Clause Detailed Table
+    # Section: Clause-by-Clause Detailed Table
     doc.add_paragraph()
     h4 = doc.add_paragraph()
-    _set_cn_font(h4.add_run("四、招标要求逐项核查明细表"), size_pt=13.5, bold=True)
+    _set_cn_font(h4.add_run(_next_h("招标要求逐项核查明细表")), size_pt=13.5, bold=True)
 
     enabled_items = [it for it in proj.checklist if it.enabled]
     item_tbl = doc.add_table(rows=1, cols=6)

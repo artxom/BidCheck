@@ -117,6 +117,7 @@ def extract_document_metadata(ast: DocumentAST) -> None:
 def run_deterministic_scanners(
     response_ast: DocumentAST,
     tender_ast: DocumentAST | None = None,
+    target_lot_override: str | None = None,
 ) -> list[DeterministicFinding]:
     """Zero-token built-in capability scanners for formal redlines, blanks, consistency & seal slots."""
     findings: list[DeterministicFinding] = []
@@ -176,7 +177,7 @@ def run_deterministic_scanners(
         or response_ast.metadata.get("project_code")
         or ""
     )
-    target_lot = response_ast.metadata.get("target_lot", "")
+    target_lot = (target_lot_override or "").strip().upper() or response_ast.metadata.get("target_lot", "")
     other_lot_markers: list[tuple[str, str]] = []
     if tender_ast and target_lot:
         for lot_desc in tender_ast.detected_lots:
@@ -346,7 +347,9 @@ def run_deterministic_scanners(
 
     # 4. Compare Tender embedded Excel templates against Response tables/embedded Excels
     if tender_ast is not None and tender_ast.embedded_spreadsheets:
-        tpl_comparisons, tpl_findings = compare_embedded_excel_formats(tender_ast, response_ast)
+        tpl_comparisons, tpl_findings = compare_embedded_excel_formats(
+            tender_ast, response_ast, target_lot=target_lot or None
+        )
         response_ast.template_comparisons = tpl_comparisons
         findings.extend(tpl_findings)
     elif tender_ast is not None:
@@ -375,6 +378,32 @@ def _tokenize_cn(text: str) -> list[str]:
                 for i in range(len(cn_only) - 1):
                     tokens.append(cn_only[i : i + 2])
     return tokens
+
+
+def build_lot_excluded_section_ids(
+    ast: DocumentAST,
+    target_lot: str | None = None,
+    skip_contract: bool = True,
+) -> set[str]:
+    """Return section_ids belonging to non-target lots (or Chapter 5 contract boilerplate)."""
+    excluded: set[str] = set()
+    eff_lot = (target_lot or "").strip().upper()
+    other_lot_prefixes: set[str] = set()
+    if eff_lot and ast.detected_lots:
+        for ld in ast.detected_lots:
+            m = re.match(r"^([A-Z0-9]+)标段", ld)
+            if m and m.group(1).upper() != eff_lot:
+                code = m.group(1).upper()
+                other_lot_prefixes.update({f"{code}标段", f"标段{code}", f"分标{code}"})
+
+    for sec in ast.sections:
+        bc_up = sec.breadcrumb.upper()
+        if other_lot_prefixes and any(op in bc_up for op in other_lot_prefixes):
+            excluded.add(sec.section_id)
+            continue
+        if skip_contract and "第五章" in sec.breadcrumb and "合同" in sec.breadcrumb:
+            excluded.add(sec.section_id)
+    return excluded
 
 
 class SectionRetriever:
@@ -420,11 +449,18 @@ class SectionRetriever:
         query: str,
         keywords: list[str] | None = None,
         top_k: int = 6,
+        exclude_section_ids: set[str] | None = None,
+        deprioritize_section_ids: set[str] | None = None,
+        boost_markers: list[str] | None = None,
     ) -> list[SectionNode]:
+        excl = exclude_section_ids or set()
+        deprio = deprioritize_section_ids or set()
+        boosts = [m.lower() for m in (boost_markers or []) if m.strip()]
+
         kw_str = " ".join(keywords or [])
         q_tokens = _tokenize_cn(f"{query} {kw_str}")
         if not q_tokens:
-            return self.ast.sections[:top_k]
+            return [s for s in self.ast.sections if s.section_id not in excl][:top_k]
 
         q_counts = Counter(q_tokens)
         exact_phrases = [k.strip().lower() for k in (keywords or []) if len(k.strip()) >= 2]
@@ -432,6 +468,8 @@ class SectionRetriever:
 
         for s in self.ast.sections:
             sid = s.section_id
+            if sid in excl:
+                continue
             t_tf = self.title_tf[sid]
             b_tf = self.body_tf[sid]
             score = 0.0
@@ -447,9 +485,20 @@ class SectionRetriever:
                     score += idf * (1.0 * min(4, math.log1p(b_tf[tok]))) * math.sqrt(qf)
 
             bc_lower = s.breadcrumb.lower()
+            q_lower = query.lower()
             for ph in exact_phrases:
                 if ph in bc_lower:
+                    # Avoid rewarding negated breadcrumb phrases (e.g. "非功能需求" when querying "功能需求")
+                    if f"非{ph}" in bc_lower and f"非{ph}" not in q_lower:
+                        bc_stripped = bc_lower.replace(f"非{ph}", "")
+                        if ph not in bc_stripped:
+                            continue
                     score += 12.0
+            for bm in boosts:
+                if bm in bc_lower and score > 0:
+                    score += 5.0
+            if sid in deprio:
+                score *= 0.22
 
             if score > 0:
                 scores.append((score, s))
@@ -465,7 +514,7 @@ class SectionRetriever:
             # If matched section is a container parent (e.g. "7.2 资质证明文件") with little direct text, pull its direct children too!
             if len(sec.paragraphs) == 0 and len(sec.tables) == 0 and sec.section_id in self.children_by_parent:
                 for cid in self.children_by_parent[sec.section_id][:12]:
-                    if cid not in seen_ids and len(selected) < top_k + 6:
+                    if cid not in seen_ids and cid not in excl and len(selected) < top_k + 6:
                         selected.append(self.sec_by_id[cid])
                         seen_ids.add(cid)
             if len(selected) >= top_k:
@@ -596,6 +645,7 @@ def parse_and_cache_document(
     doc_id: str,
     tender_ast_for_response: DocumentAST | None = None,
     force_reparse: bool = False,
+    target_lot_override: str | None = None,
 ) -> DocumentAST:
     """Parse .docx or .pdf into DocumentAST, run metadata + deterministic analysis, and cache JSON on disk."""
     ensure_data_dirs()
@@ -607,7 +657,9 @@ def parse_and_cache_document(
             ast = DocumentAST.model_validate_json(cache_file.read_text(encoding="utf-8"))
             if ast.ast_version == CURRENT_AST_VERSION:
                 if doc_role == "response" and tender_ast_for_response is not None:
-                    run_deterministic_scanners(ast, tender_ast_for_response)
+                    run_deterministic_scanners(
+                        ast, tender_ast_for_response, target_lot_override=target_lot_override
+                    )
                     cache_file.write_text(ast.model_dump_json(), encoding="utf-8")
                 return ast
         except Exception:
@@ -623,7 +675,9 @@ def parse_and_cache_document(
 
     extract_document_metadata(ast)
     if doc_role == "response":
-        run_deterministic_scanners(ast, tender_ast_for_response)
+        run_deterministic_scanners(
+            ast, tender_ast_for_response, target_lot_override=target_lot_override
+        )
 
     cache_file.write_text(ast.model_dump_json(), encoding="utf-8")
     return ast

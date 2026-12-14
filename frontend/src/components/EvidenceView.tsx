@@ -317,6 +317,17 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
 
           {/* Embedded Excel Spreadsheets */}
           {(section.embedded_spreadsheets ?? []).map((xls) =>
+            xls.sheets.length === 0 && xls.parse_error ? (
+              <div
+                key={xls.attachment_id}
+                className="px-2.5 py-2 rounded-[7px] bg-[#FF9500]/[0.08] dark:bg-[#FF9F0A]/[0.12] border border-[#FF9500]/20 dark:border-[#FF9F0A]/25 text-[11.5px] text-[#92400E] dark:text-[#FFB340] flex items-center gap-2"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  内嵌 Excel《{xls.filename}》解析失败：{xls.parse_error}
+                </span>
+              </div>
+            ) : (
             xls.sheets.map((sh, sIdx) => {
               const key = `${xls.attachment_id}_${sIdx}`;
               const isExpanded = Boolean(expandedTables[key]);
@@ -383,7 +394,8 @@ export const EvidenceView: React.FC<EvidenceViewProps> = ({
                   )}
                 </div>
               );
-            }),
+            })
+            ),
           )}
 
           {/* Embedded Scanned Images Gallery */}

@@ -141,6 +141,13 @@ def _extract_all_media_webp(
                 seen_mids.add(mid)
                 ordered_mids.append(mid)
 
+    if proj.scoring_plan:
+        for sc in proj.scoring_plan.criteria:
+            for mid in sc.media_ids:
+                if mid not in seen_mids and mid in ast.media_index:
+                    seen_mids.add(mid)
+                    ordered_mids.append(mid)
+
     if not ordered_mids:
         return {}, {}
 

@@ -318,7 +318,11 @@ async def api_upload_scoring_table(
                 break
             out_f.write(chunk)
 
-    return await _finalize_scoring_doc(project_id, dest_path, orig_name=orig_name)
+    try:
+        return await _finalize_scoring_doc(project_id, dest_path, orig_name=orig_name)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
 
 
 @router.delete("/projects/{project_id}/scoring-table")
@@ -326,8 +330,17 @@ async def api_delete_scoring_table(project_id: str) -> dict[str, Any]:
     proj = get_project(project_id)
     if not proj:
         raise HTTPException(status_code=404, detail="项目不存在")
+    had_uploaded_plan = bool(proj.scoring_plan and proj.scoring_plan.source == "uploaded_excel")
     update_project_fields(project_id, scoring_doc_json=None)
     await EVENT_BUS.emit(project_id, "doc_mounted", {"doc_role": "scoring", "summary": None})
+    if had_uploaded_plan:
+        msg = append_message(
+            project_id,
+            "assistant",
+            "已移除独立评分表，点击「重新规划」后将自动从招标文件提取或按行业惯例构建评分体系。",
+            msg_type="text",
+        )
+        await EVENT_BUS.emit(project_id, "chat_message", msg.model_dump())
     return {"project": get_project(project_id).model_dump()}  # type: ignore[union-attr]
 
 
@@ -364,7 +377,9 @@ async def api_get_response_outline(project_id: str) -> dict[str, Any]:
     proj = get_project(project_id)
     if not proj or not proj.response_doc:
         return {"sections": [], "deterministic_findings": []}
-    src = proj.response_doc.metadata.get("source_path", "")
+    src = str(proj.response_doc.metadata.get("source_path") or "")
+    if not src or not Path(src).exists():
+        return {"sections": [], "deterministic_findings": []}
     ast = await asyncio.to_thread(parse_and_cache_document, src, "response", proj.response_doc.doc_id)
     lite_sections = [
         {
@@ -390,7 +405,9 @@ async def api_get_section_detail(project_id: str, section_id: str) -> dict[str, 
     proj = get_project(project_id)
     if not proj or not proj.response_doc:
         raise HTTPException(status_code=404, detail="尚未挂载响应文件")
-    src = proj.response_doc.metadata.get("source_path", "")
+    src = str(proj.response_doc.metadata.get("source_path") or "")
+    if not src or not Path(src).exists():
+        raise HTTPException(status_code=404, detail="响应文件源文件不存在或已移动")
     ast = await asyncio.to_thread(parse_and_cache_document, src, "response", proj.response_doc.doc_id)
     sec = next((s for s in ast.sections if s.section_id == section_id), None)
     if not sec:
@@ -421,7 +438,9 @@ async def api_get_media_preview(project_id: str, media_id: str) -> FileResponse:
     proj = get_project(project_id)
     if not proj or not proj.response_doc:
         raise HTTPException(status_code=404, detail="响应文件不存在")
-    src = proj.response_doc.metadata.get("source_path", "")
+    src = str(proj.response_doc.metadata.get("source_path") or "")
+    if not src or not Path(src).exists():
+        raise HTTPException(status_code=404, detail="响应文件源文件不存在或已移动")
     ast = await asyncio.to_thread(parse_and_cache_document, src, "response", proj.response_doc.doc_id)
     jpg_path = await asyncio.to_thread(extract_media_jpeg, ast, media_id, 1280, 82)
     if not jpg_path or not jpg_path.exists():

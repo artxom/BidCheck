@@ -12,15 +12,18 @@ Supports:
 
 from __future__ import annotations
 
+import ast
 import csv
 import io
 import re
 import struct
 import zipfile
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook
+from openpyxl.utils import column_index_from_string
 
 from backend.parsers.models import (
     EmbeddedSpreadsheet,
@@ -68,11 +71,27 @@ HEADER_HINT_TOKENS = (
 )
 
 
+def _sanitize_filename(raw_name: str, fallback: str = "embedded.xlsx") -> str:
+    """Strip both POSIX (/) and Windows (\\) path components so local paths never leak."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", (raw_name or "").strip())
+    if not cleaned:
+        return fallback
+    parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
+    base = parts[-1] if parts else ""
+    return base[:160] if base else fallback
+
+
 def _clean_cell_text(val: Any, number_format: str = "") -> str:
     if val is None:
         return ""
     if isinstance(val, bool):
         return "是" if val else "否"
+    if isinstance(val, datetime):
+        if val.hour == 0 and val.minute == 0 and val.second == 0:
+            return val.strftime("%Y-%m-%d")
+        return val.strftime("%Y-%m-%d %H:%M")
+    if isinstance(val, date):
+        return val.strftime("%Y-%m-%d")
     if isinstance(val, (int, float)):
         if "%" in (number_format or ""):
             pct = val * 100.0
@@ -162,6 +181,64 @@ def _detect_header_row_idx(rows: list[list[str]]) -> int:
     return best_idx
 
 
+SUMMARY_ROW_PREFIXES = ("合计", "总计", "小计", "总报价", "项目报价", "大写", "小写", "税后", "含税")
+
+
+def detect_effective_headers(rows: list[list[str]]) -> tuple[int, list[str]]:
+    """Detect effective header row index and column headers, composing 2-tier merged group headers cleanly.
+
+    Returns `(effective_header_row_idx, headers)` where data rows begin at `effective_header_row_idx + 1`.
+    """
+    if not rows:
+        return 0, []
+    h_idx = _detect_header_row_idx(rows)
+    base_row = rows[h_idx] if h_idx < len(rows) else rows[0]
+    col_count = len(base_row)
+
+    # Check if h_idx + 1 is a 2-tier sub-header row beneath horizontally merged parent group headers
+    if h_idx + 1 < len(rows) and col_count >= 3:
+        sub_row = rows[h_idx + 1]
+        has_horiz_group = any(
+            base_row[c].strip() and base_row[c].strip() == base_row[c + 1].strip()
+            for c in range(col_count - 1)
+        )
+        if has_horiz_group:
+            # Verify sub-cells under horizontal parent groups have distinct short non-numeric header labels
+            sub_non_empty = [c.strip() for c in sub_row if c.strip()]
+            sub_numeric = sum(
+                1 for c in sub_non_empty if re.fullmatch(r"[\d.,%¥￥+-]+", c)
+            )
+            sub_avg_len = sum(len(c) for c in sub_non_empty) / max(1, len(sub_non_empty))
+            has_split_under_group = False
+            for c in range(col_count - 1):
+                if base_row[c].strip() and base_row[c].strip() == base_row[c + 1].strip():
+                    sc0 = sub_row[c].strip() if c < len(sub_row) else ""
+                    sc1 = sub_row[c + 1].strip() if c + 1 < len(sub_row) else ""
+                    if sc0 and sc1 and sc0 != sc1:
+                        has_split_under_group = True
+                        break
+            sub_hint_hits = sum(
+                1 for c in set(sub_non_empty) if any(tok in c for tok in HEADER_HINT_TOKENS)
+            )
+            if (
+                has_split_under_group
+                and sub_numeric == 0
+                and sub_avg_len <= 18
+                and (sub_hint_hits >= 1 or len(set(sub_non_empty)) >= 2)
+            ):
+                composed: list[str] = []
+                for c in range(col_count):
+                    top = base_row[c].strip()
+                    bot = sub_row[c].strip() if c < len(sub_row) else ""
+                    if top and bot and top != bot:
+                        composed.append(f"{top}-{bot}")
+                    else:
+                        composed.append(bot or top)
+                return h_idx + 1, composed
+
+    return h_idx, list(base_row)
+
+
 def _build_sheet_model(
     sheet_name: str,
     raw_rows: list[list[str]],
@@ -171,14 +248,21 @@ def _build_sheet_model(
     if not rows:
         return None
     max_cols = max((len(r) for r in rows), default=0)
-    header_row_idx = _detect_header_row_idx(rows)
-    headers = rows[header_row_idx] if header_row_idx < len(rows) else rows[0]
+    header_row_idx, headers = detect_effective_headers(rows)
 
-    # Detect empty cells below header row
+    # Detect empty cells below header row (skipping filled summary/total rows)
     empty_alerts: list[EmptyCellAlert] = []
     if len(rows) > header_row_idx + 1 and max_cols >= 2:
         for r_idx in range(header_row_idx + 1, len(rows)):
             r = rows[r_idx]
+            non_empty_in_row = [c.strip() for c in r if c.strip()]
+            if not non_empty_in_row:
+                continue
+            if (
+                any(non_empty_in_row[0].startswith(pref) for pref in SUMMARY_ROW_PREFIXES)
+                and len(non_empty_in_row) >= 2
+            ):
+                continue
             row_ctx = " | ".join(c for c in r[:2] if c.strip())[:60]
             for c_idx, val in enumerate(r):
                 hdr = headers[c_idx] if c_idx < len(headers) else f"列{c_idx + 1}"
@@ -195,7 +279,14 @@ def _build_sheet_model(
 
     # Render Markdown table (preserving banner titles above header as notes)
     md_lines: list[str] = []
-    for pre_idx in range(header_row_idx):
+    # Skip repeating the parent row of a composed 2-tier header as a redundant banner note
+    top_banner_end = header_row_idx
+    if header_row_idx >= 1 and any("-" in h for h in headers):
+        prev_vals = set(c.strip() for c in rows[header_row_idx - 1] if c.strip())
+        if prev_vals and all(any(pv in h for h in headers) for pv in prev_vals):
+            top_banner_end = header_row_idx - 1
+
+    for pre_idx in range(top_banner_end):
         pre_vals = list(dict.fromkeys(c.strip() for c in rows[pre_idx] if c.strip()))
         if pre_vals:
             md_lines.append(" ".join(pre_vals)[:240])
@@ -222,6 +313,180 @@ def _build_sheet_model(
     )
 
 
+_CELL_REF_RE = re.compile(r"\$?([A-Za-z]{1,3})\$?(\d{1,5})")
+_FUNC_RANGE_RE = re.compile(
+    r"\b(SUM|AVERAGE|AVG|MIN|MAX)\s*\(\s*([^()]+?)\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _safe_eval_arith(expr: str) -> float | None:
+    """Safely evaluate basic arithmetic expressions via AST (no eval)."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _visit(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _visit(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp):
+            val = _visit(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return val
+            if isinstance(node.op, ast.USub):
+                return -val
+            raise ValueError("unsupported unary op")
+        if isinstance(node, ast.BinOp):
+            left = _visit(node.left)
+            right = _visit(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if abs(right) < 1e-12:
+                    raise ValueError("div by zero")
+                return left / right
+            raise ValueError("unsupported binop")
+        raise ValueError("unsupported ast node")
+
+    try:
+        return _visit(tree)
+    except Exception:
+        return None
+
+
+def _resolve_uncached_formulas(
+    raw_bytes: bytes,
+    sheet_title: str,
+    numeric_cells: dict[tuple[int, int], float],
+    grid: list[list[str]],
+    num_formats: list[list[str]],
+    max_r: int,
+    max_c: int,
+) -> None:
+    """Evaluate simple uncached Excel formulas (SUM/AVERAGE/arithmetic) when data_only=True yields None."""
+    try:
+        wb_f = load_workbook(io.BytesIO(raw_bytes), data_only=False, read_only=False)
+    except Exception:
+        return
+
+    try:
+        if sheet_title not in wb_f.sheetnames:
+            return
+        ws_f = wb_f[sheet_title]
+        formulas: dict[tuple[int, int], str] = {}
+        for r_idx in range(1, max_r + 1):
+            for c_idx in range(1, max_c + 1):
+                if grid[r_idx - 1][c_idx - 1]:
+                    continue
+                val = ws_f.cell(row=r_idx, column=c_idx).value
+                if isinstance(val, str) and val.startswith("="):
+                    formulas[(r_idx, c_idx)] = val[1:].strip()
+
+        if not formulas:
+            return
+
+        memo: dict[tuple[int, int], float | None] = {}
+
+        def _get_cell_num(r: int, c: int, visiting: set[tuple[int, int]]) -> float | None:
+            key = (r, c)
+            if key in numeric_cells:
+                return numeric_cells[key]
+            if key in memo:
+                return memo[key]
+            if key in formulas and key not in visiting and len(visiting) < 10:
+                visiting.add(key)
+                res = _eval_formula(formulas[key], visiting)
+                visiting.remove(key)
+                memo[key] = res
+                return res
+            return None
+
+        def _expand_arg_values(args_str: str, visiting: set[tuple[int, int]]) -> list[float]:
+            vals: list[float] = []
+            for part in args_str.split(","):
+                p = part.strip()
+                if not p:
+                    continue
+                if ":" in p:
+                    sides = p.split(":", 1)
+                    m1 = _CELL_REF_RE.fullmatch(sides[0].strip())
+                    m2 = _CELL_REF_RE.fullmatch(sides[1].strip())
+                    if m1 and m2:
+                        c1, r1 = column_index_from_string(m1.group(1)), int(m1.group(2))
+                        c2, r2 = column_index_from_string(m2.group(1)), int(m2.group(2))
+                        for rr in range(min(r1, r2), min(max(r1, r2), max_r) + 1):
+                            for cc in range(min(c1, c2), min(max(c1, c2), max_c) + 1):
+                                nv = _get_cell_num(rr, cc, visiting)
+                                if nv is not None:
+                                    vals.append(nv)
+                else:
+                    ev = _eval_formula(p, visiting)
+                    if ev is not None:
+                        vals.append(ev)
+            return vals
+
+        def _eval_formula(expr: str, visiting: set[tuple[int, int]]) -> float | None:
+            # Skip cross-sheet formulas (containing '!')
+            if "!" in expr:
+                return None
+            work = expr
+
+            # Iteratively resolve SUM / AVERAGE / MIN / MAX calls
+            for _ in range(6):
+                m = _FUNC_RANGE_RE.search(work)
+                if not m:
+                    break
+                fn = m.group(1).upper()
+                vals = _expand_arg_values(m.group(2), visiting)
+                if not vals:
+                    agg = 0.0
+                elif fn == "SUM":
+                    agg = sum(vals)
+                elif fn in ("AVERAGE", "AVG"):
+                    agg = sum(vals) / len(vals)
+                elif fn == "MIN":
+                    agg = min(vals)
+                else:
+                    agg = max(vals)
+                work = work[: m.start()] + repr(agg) + work[m.end() :]
+
+            # Replace percentage literals like 50% -> (50/100.0)
+            work = re.sub(r"(\d+(?:\.\d+)?)%", r"(\1/100.0)", work)
+
+            # Replace remaining cell references (e.g. B2, $C$3)
+            missing_ref = False
+
+            def _sub_ref(match: re.Match[str]) -> str:
+                nonlocal missing_ref
+                cc = column_index_from_string(match.group(1))
+                rr = int(match.group(2))
+                nv = _get_cell_num(rr, cc, visiting)
+                if nv is None:
+                    missing_ref = True
+                    return "0.0"
+                return repr(nv)
+
+            work = _CELL_REF_RE.sub(_sub_ref, work)
+            if missing_ref:
+                return None
+            return _safe_eval_arith(work)
+
+        for (r_idx, c_idx), f_expr in formulas.items():
+            val = _eval_formula(f_expr, {(r_idx, c_idx)})
+            if val is not None:
+                numeric_cells[(r_idx, c_idx)] = val
+                grid[r_idx - 1][c_idx - 1] = _clean_cell_text(val, num_formats[r_idx - 1][c_idx - 1])
+    finally:
+        wb_f.close()
+
+
 def _parse_xlsx_bytes(raw_bytes: bytes) -> list[EmbeddedSpreadsheetSheet]:
     wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=False)
     sheets: list[EmbeddedSpreadsheetSheet] = []
@@ -235,12 +500,25 @@ def _parse_xlsx_bytes(raw_bytes: bytes) -> list[EmbeddedSpreadsheetSheet]:
                 continue
 
             grid: list[list[str]] = [[""] * max_c for _ in range(max_r)]
+            num_formats: list[list[str]] = [[""] * max_c for _ in range(max_r)]
+            numeric_cells: dict[tuple[int, int], float] = {}
+            has_empty_cell = False
             for r_idx in range(1, max_r + 1):
                 for c_idx in range(1, max_c + 1):
                     cell = ws.cell(row=r_idx, column=c_idx)
-                    grid[r_idx - 1][c_idx - 1] = _clean_cell_text(
-                        cell.value, str(cell.number_format or "")
-                    )
+                    nfmt = str(cell.number_format or "")
+                    num_formats[r_idx - 1][c_idx - 1] = nfmt
+                    if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
+                        numeric_cells[(r_idx, c_idx)] = float(cell.value)
+                    cleaned = _clean_cell_text(cell.value, nfmt)
+                    grid[r_idx - 1][c_idx - 1] = cleaned
+                    if not cleaned:
+                        has_empty_cell = True
+
+            if has_empty_cell:
+                _resolve_uncached_formulas(
+                    raw_bytes, ws.title, numeric_cells, grid, num_formats, max_r, max_c
+                )
 
             merged_ranges: list[str] = []
             for mrange in ws.merged_cells.ranges:
@@ -457,7 +735,7 @@ def _unwrap_ole10_native(stream_bytes: bytes) -> tuple[str, bytes] | None:
         pos += 4
         payload = stream_bytes[pos : pos + data_len]
         if payload:
-            return Path(label).name or "embedded.xlsx", payload
+            return _sanitize_filename(label, "embedded.xlsx"), payload
     except Exception:
         pass
 
@@ -722,26 +1000,47 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
     return sheets
 
 
+def _get_ole_stream(streams: dict[str, bytes], *names: str) -> bytes | None:
+    """Case-insensitive lookup into OLE2 CFB streams per MS-CFB spec."""
+    lower_map = {k.lower(): v for k, v in streams.items()}
+    for nm in names:
+        hit = lower_map.get(nm.lower())
+        if hit is not None:
+            return hit
+    return None
+
+
+def _is_ooxml_excel_zip(raw_bytes: bytes) -> bool:
+    if not raw_bytes.startswith(ZIP_MAGIC):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            names = set(zf.namelist())
+            return "xl/workbook.xml" in names or any(n.startswith("xl/worksheets/") for n in names)
+    except Exception:
+        return False
+
+
 def is_likely_spreadsheet_bytes(raw_bytes: bytes, filename: str = "") -> bool:
     """Quickly determine if a binary blob (e.g. from word/embeddings/) is an Excel spreadsheet."""
-    ext = Path(filename).suffix.lower()
+    ext = Path(_sanitize_filename(filename, "")).suffix.lower() if filename else ""
     if ext in (".xlsx", ".xlsm", ".xls", ".csv"):
+        if raw_bytes.startswith(ZIP_MAGIC) and ext in (".xlsx", ".xlsm"):
+            return _is_ooxml_excel_zip(raw_bytes)
         return True
     if raw_bytes.startswith(ZIP_MAGIC):
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-                names = set(zf.namelist())
-                return "xl/workbook.xml" in names or any(n.startswith("xl/worksheets/") for n in names)
-        except Exception:
-            return False
+        return _is_ooxml_excel_zip(raw_bytes)
     if raw_bytes.startswith(OLE2_MAGIC):
         streams = _extract_ole2_streams(raw_bytes)
-        if "Workbook" in streams or "Book" in streams:
+        if _get_ole_stream(streams, "Workbook", "Book") is not None:
             return True
-        if "Package" in streams and is_likely_spreadsheet_bytes(streams["Package"], "package.xlsx"):
-            return True
-        if "\x01Ole10Native" in streams:
-            unwrapped = _unwrap_ole10_native(streams["\x01Ole10Native"])
+        pkg = _get_ole_stream(streams, "Package")
+        if pkg is not None:
+            # Inspect actual bytes (NEVER pass a fake .xlsx filename!)
+            return is_likely_spreadsheet_bytes(pkg, "")
+        ole10 = _get_ole_stream(streams, "\x01Ole10Native")
+        if ole10 is not None:
+            unwrapped = _unwrap_ole10_native(ole10)
             if unwrapped:
                 uname, upayload = unwrapped
                 return is_likely_spreadsheet_bytes(upayload, uname)
@@ -759,42 +1058,53 @@ def parse_excel_bytes(
     context_text: str = "",
 ) -> EmbeddedSpreadsheet:
     """Parse raw bytes of .xlsx, .xlsm, .xls, .csv, or OLE2 .bin into an EmbeddedSpreadsheet."""
-    ext = Path(filename).suffix.lower() or ".xlsx"
-    resolved_name = Path(filename).name or f"{attachment_id}{ext}"
+    resolved_name = _sanitize_filename(filename, f"{attachment_id}.xlsx")
+    ext = Path(resolved_name).suffix.lower() or ".xlsx"
     sheets: list[EmbeddedSpreadsheetSheet] = []
     parse_error = ""
 
     try:
         if raw_bytes.startswith(ZIP_MAGIC) and ext != ".csv":
-            # Verify it is an OOXML Excel package before loading with openpyxl
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-                names = set(zf.namelist())
-                if "xl/workbook.xml" not in names and not any(
-                    n.startswith("xl/worksheets/") for n in names
-                ):
-                    raise ValueError("ZIP 附件并非 Excel 工作簿")
+            if not _is_ooxml_excel_zip(raw_bytes):
+                raise ValueError("ZIP 附件并非 Excel 工作簿")
             sheets = _parse_xlsx_bytes(raw_bytes)
             if ext == ".bin":
                 ext = ".xlsx"
         elif raw_bytes.startswith(OLE2_MAGIC):
             streams = _extract_ole2_streams(raw_bytes)
-            if "Package" in streams and streams["Package"].startswith(ZIP_MAGIC):
-                sheets = _parse_xlsx_bytes(streams["Package"])
-                ext = ".xlsx"
-            elif "\x01Ole10Native" in streams:
-                unwrapped = _unwrap_ole10_native(streams["\x01Ole10Native"])
+            pkg = _get_ole_stream(streams, "Package")
+            ole10 = _get_ole_stream(streams, "\x01Ole10Native")
+            wb_stream = _get_ole_stream(streams, "Workbook", "Book")
+
+            if pkg is not None:
+                if _is_ooxml_excel_zip(pkg):
+                    sheets = _parse_xlsx_bytes(pkg)
+                    ext = ".xlsx"
+                elif pkg.startswith(OLE2_MAGIC):
+                    inner_wb = _get_ole_stream(_extract_ole2_streams(pkg), "Workbook", "Book")
+                    if not inner_wb:
+                        raise ValueError("OLE Package 内嵌文件不含 Excel 工作簿流")
+                    sheets = _parse_xls_biff8(inner_wb)
+                    ext = ".xls"
+                else:
+                    raise ValueError("OLE Package 内嵌附件并非 Excel 工作簿")
+            elif ole10 is not None:
+                unwrapped = _unwrap_ole10_native(ole10)
                 if not unwrapped:
                     raise ValueError("未能从 OLE10Native 容器解包内嵌文件")
                 inner_name, inner_payload = unwrapped
+                inner_name = _sanitize_filename(inner_name, "")
                 if inner_name and not inner_name.startswith("embedded."):
                     resolved_name = inner_name
                 inner_ext = Path(resolved_name).suffix.lower()
                 if inner_payload.startswith(ZIP_MAGIC):
+                    if not _is_ooxml_excel_zip(inner_payload):
+                        raise ValueError(f"OLE 内嵌 ZIP 并非 Excel 工作簿: {resolved_name}")
                     sheets = _parse_xlsx_bytes(inner_payload)
                     ext = inner_ext if inner_ext in (".xlsx", ".xlsm") else ".xlsx"
                 elif inner_payload.startswith(OLE2_MAGIC):
                     inner_streams = _extract_ole2_streams(inner_payload)
-                    wb_data = inner_streams.get("Workbook") or inner_streams.get("Book")
+                    wb_data = _get_ole_stream(inner_streams, "Workbook", "Book")
                     if not wb_data:
                         raise ValueError("OLE 内嵌文件不包含 Excel Workbook 流")
                     sheets = _parse_xls_biff8(wb_data)
@@ -804,9 +1114,8 @@ def parse_excel_bytes(
                     ext = ".csv"
                 else:
                     raise ValueError(f"OLE 内嵌对象不是受支持的 Excel 文件: {resolved_name}")
-            elif "Workbook" in streams or "Book" in streams:
-                wb_data = streams.get("Workbook") or streams.get("Book") or b""
-                sheets = _parse_xls_biff8(wb_data)
+            elif wb_stream is not None:
+                sheets = _parse_xls_biff8(wb_stream)
                 ext = ".xls"
             else:
                 raise ValueError("OLE2 附件不含 Excel 工作簿流")

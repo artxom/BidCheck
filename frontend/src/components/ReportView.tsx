@@ -198,7 +198,16 @@ export const ReportView: React.FC<ReportViewProps> = ({
   return (
     <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
       {/* Prominent Simulated Final Score Hero Card */}
-      {scoringSummary && (
+      {scoringSummary && (() => {
+        const hasPendingDims = scoringSummary.dimension_summaries.some(
+          (d) => d.status === 'not_evaluable' || d.status === 'partial',
+        );
+        const evalRatePct =
+          scoringSummary.evaluated_max_score > 0
+            ? (scoringSummary.evaluated_score / scoringSummary.evaluated_max_score) * 100
+            : scoringSummary.final_rate_pct;
+        const heroRateForColor = hasPendingDims ? evalRatePct : scoringSummary.final_rate_pct;
+        return (
         <div className="rounded-[12px] macos-card overflow-hidden border-[#007AFF]/20 dark:border-[#0A84FF]/28 bg-gradient-to-br from-[#007AFF]/[0.06] via-white to-white dark:from-[#0A84FF]/[0.14] dark:via-[#222226] dark:to-[#1E1E22] p-3.5 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1.5 min-w-0">
@@ -249,7 +258,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
             <div className="text-right shrink-0 tabular-nums">
               <div className="flex items-baseline justify-end gap-0.5 leading-none">
                 <span
-                  className={`text-[30px] font-bold tracking-tight ${scoreColorClass(scoringSummary.final_rate_pct)}`}
+                  className={`text-[30px] font-bold tracking-tight ${scoreColorClass(heroRateForColor)}`}
                 >
                   {formatNum(scoringSummary.final_score)}
                 </span>
@@ -258,7 +267,9 @@ export const ReportView: React.FC<ReportViewProps> = ({
                 </span>
               </div>
               <div className="text-[10.5px] text-[#8E8E93] mt-1">
-                得分率 {scoringSummary.final_rate_pct.toFixed(1)}%
+                {hasPendingDims && scoringSummary.evaluated_max_score > 0
+                  ? `已评得分率 ${evalRatePct.toFixed(1)}%`
+                  : `得分率 ${scoringSummary.final_rate_pct.toFixed(1)}%`}
               </div>
             </div>
           </div>
@@ -339,7 +350,8 @@ export const ReportView: React.FC<ReportViewProps> = ({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Executive Verdict Card */}
       <div className="rounded-[12px] macos-card p-3.5 space-y-3">

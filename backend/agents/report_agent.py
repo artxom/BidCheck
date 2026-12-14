@@ -101,8 +101,13 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
 
     scoring_block = ""
     if scoring_summary:
+        is_w = scoring_summary.scoring_mode == "weighted"
         dim_lines = [
-            f"  - {d.name}: 原始 {d.raw_scored:g}/{d.raw_max_score:g} × 权重 {int(round(d.weight*100))}% = 加权 {d.weighted_score:g}/{d.weighted_max_score:g}（{d.note or '实评'}）"
+            (
+                f"  - {d.name}: 原始 {d.raw_scored:g}/{d.raw_max_score:g} × 权重 {int(round(d.weight*100))}% = 加权 {d.weighted_score:g}/{d.weighted_max_score:g}（{d.note or '实评'}）"
+                if is_w and d.weight < 0.999
+                else f"  - {d.name}: {d.weighted_score:g}/{d.weighted_max_score:g}分（{d.note or '实评'}）"
+            )
             for d in scoring_summary.dimension_summaries
         ]
         ded_lines = [f"  - {x}" for x in scoring_summary.top_deductions[:5]]

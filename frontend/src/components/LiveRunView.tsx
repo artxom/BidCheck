@@ -266,7 +266,11 @@ export const LiveRunView: React.FC<LiveRunViewProps> = ({
                         </div>
                       </div>
                       <span className="text-[11px] font-semibold tabular-nums shrink-0 macos-well px-1.5 py-0.5 rounded-[4px] text-[#1D1D1F] dark:text-[#F5F5F7]">
-                        {sc.awarded_score !== null ? `${sc.awarded_score}/${sc.max_score}` : `${sc.max_score}分`}
+                        {sc.score_status === 'not_evaluable'
+                          ? `待评/${sc.max_score}`
+                          : sc.awarded_score !== null
+                            ? `${sc.awarded_score}/${sc.max_score}`
+                            : `${sc.max_score}分`}
                       </span>
                     </div>
                   ))}

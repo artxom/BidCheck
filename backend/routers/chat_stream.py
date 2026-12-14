@@ -104,10 +104,12 @@ async def api_start_run(project_id: str, req: RunRequest) -> dict[str, Any]:
     started = launch_background_inspection(project_id, recheck_only=req.recheck_only)
     if started:
         enabled_cnt = sum(1 for it in proj.checklist if it.enabled)
+        sc_cnt = sum(1 for c in (proj.scoring_plan.criteria if proj.scoring_plan else []) if c.enabled)
+        sc_part = f" · 评分 `{sc_cnt}` 项" if sc_cnt > 0 else ""
         note = (
             "已开始复检问题项。"
             if req.recheck_only
-            else f"已开始并发核查（`{enabled_cnt}` 项）。"
+            else f"已开始并发核查（核查 `{enabled_cnt}` 项{sc_part}）。"
         )
         msg = append_message(project_id, "assistant", note, msg_type="text")
         await EVENT_BUS.emit(project_id, "chat_message", msg.model_dump())

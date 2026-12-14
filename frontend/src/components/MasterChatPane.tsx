@@ -270,6 +270,7 @@ interface ScoringSlotBarProps {
   samples: WorkspaceSample[];
   isUploading: boolean;
   uploadPct: number;
+  disabled?: boolean;
   readOnly?: boolean;
   onSelectFile: (file: File) => void;
   onDeleteFile: () => void;
@@ -282,6 +283,7 @@ const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
   samples,
   isUploading,
   uploadPct,
+  disabled = false,
   readOnly = false,
   onSelectFile,
   onDeleteFile,
@@ -313,26 +315,26 @@ const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
             : '上传独立评分表 Excel（.xlsx / .xls / .csv），留空则自动从招标文件提取或按行业惯例构思'
         }
         onDragOver={(e) => {
-          if (readOnly) return;
+          if (readOnly || disabled) return;
           e.preventDefault();
           setDragOver(true);
         }}
         onDragLeave={() => {
-          if (!readOnly) setDragOver(false);
+          if (!readOnly && !disabled) setDragOver(false);
         }}
         onDrop={(e) => {
-          if (readOnly) return;
+          if (readOnly || disabled) return;
           e.preventDefault();
           setDragOver(false);
           const f = e.dataTransfer.files?.[0];
           if (f) onSelectFile(f);
         }}
         onClick={() => {
-          if (readOnly || isUploading) return;
+          if (readOnly || disabled || isUploading) return;
           inputRef.current?.click();
         }}
         className={`relative w-full h-[26px] rounded-[7px] px-2.5 flex items-center justify-between gap-2 transition-all ${
-          readOnly ? 'cursor-default' : 'cursor-pointer'
+          readOnly || disabled ? 'cursor-default opacity-80' : 'cursor-pointer'
         } ${
           dragOver
             ? 'border border-[#007AFF] dark:border-[#0A84FF] bg-[#007AFF]/[0.07] dark:bg-[#0A84FF]/[0.14]'
@@ -396,7 +398,7 @@ const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
               {scoringPlan.source_label}
             </span>
           )}
-          {!readOnly && scoringDoc && !isUploading && (
+          {!readOnly && !disabled && scoringDoc && !isUploading && (
             <button
               type="button"
               title="移除独立评分表（改用自动提取）"
@@ -406,7 +408,7 @@ const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
               <X className="w-3 h-3" />
             </button>
           )}
-          {!readOnly && !isUploading && scoringSamples.length > 0 && (
+          {!readOnly && !disabled && !isUploading && scoringSamples.length > 0 && (
             <div ref={pickerRef} className="relative">
               <button
                 type="button"
@@ -541,6 +543,7 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
         samples={samples}
         isUploading={uploadingRole === 'scoring'}
         uploadPct={uploadPct}
+        disabled={isRunning}
         readOnly={readOnly}
         onSelectFile={onUploadScoringFile}
         onDeleteFile={onDeleteScoringFile}

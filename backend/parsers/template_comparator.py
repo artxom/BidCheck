@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from backend.parsers.excel_parser import _detect_header_row_idx
+from backend.parsers.excel_parser import detect_effective_headers
 from backend.parsers.models import (
     DeterministicFinding,
     DocumentAST,
@@ -166,8 +166,9 @@ def _collect_response_candidates(response_ast: DocumentAST) -> list[_CandidateRe
         for tbl in sec.tables:
             if not tbl.rows or tbl.col_count < 2:
                 continue
-            h_idx = _detect_header_row_idx(tbl.rows)
-            hdrs = tbl.rows[h_idx] if h_idx < len(tbl.rows) else tbl.headers
+            h_idx, hdrs = detect_effective_headers(tbl.rows)
+            if not hdrs:
+                hdrs = tbl.headers
             candidates.append(
                 _CandidateResponseTable(
                     source="word_table",
@@ -254,8 +255,7 @@ def _compare_headers_and_structure(
 
     t_norm_list = [_norm_header(h) for h in t_non_empty]
     c_norm_list = [_norm_header(h) for h in c_non_empty]
-    t_core_map = {_norm_header_core(h): h for h in t_non_empty if _norm_header_core(h)}
-    c_core_map = {_norm_header_core(h): h for h in c_non_empty if _norm_header_core(h)}
+    c_core_list = [_norm_header_core(h) for h in c_non_empty]
 
     diffs: list[TemplateFormatDiff] = []
 
@@ -269,31 +269,40 @@ def _compare_headers_and_structure(
             )
         )
 
-    # 2. Missing columns, extra columns, and renamed/unit-altered headers
-    missing_cols: list[str] = []
+    # 2. One-to-one index-based matching (handles duplicate sub-headers like 单价/合价 accurately!)
+    used_c_indices: set[int] = set()
+    t_to_c: dict[int, int] = {}
     renamed_pairs: list[str] = []
-    matched_c_norms: set[str] = set()
-    common_t_order: list[str] = []
-    common_c_positions: list[int] = []
 
-    for th, tn in zip(t_non_empty, t_norm_list):
-        if tn in c_norm_list:
-            matched_c_norms.add(tn)
-            common_t_order.append(tn)
-            common_c_positions.append(c_norm_list.index(tn))
+    # Pass A: exact normalized match in sequential order
+    for t_idx, tn in enumerate(t_norm_list):
+        for c_idx, cn in enumerate(c_norm_list):
+            if c_idx not in used_c_indices and cn == tn:
+                used_c_indices.add(c_idx)
+                t_to_c[t_idx] = c_idx
+                break
+
+    # Pass B: core-header (without parenthetical unit) match for remaining unmatched columns
+    missing_cols: list[str] = []
+    for t_idx, th in enumerate(t_non_empty):
+        if t_idx in t_to_c:
+            continue
+        tc = _norm_header_core(th)
+        matched_c: int | None = None
+        if tc:
+            for c_idx, cc in enumerate(c_core_list):
+                if c_idx not in used_c_indices and cc == tc:
+                    matched_c = c_idx
+                    break
+        if matched_c is not None:
+            used_c_indices.add(matched_c)
+            t_to_c[t_idx] = matched_c
+            renamed_pairs.append(f"「{th}」→「{c_non_empty[matched_c]}」")
         else:
-            tc = _norm_header_core(th)
-            if tc and tc in c_core_map:
-                ch = c_core_map[tc]
-                cn = _norm_header(ch)
-                matched_c_norms.add(cn)
-                renamed_pairs.append(f"「{th}」→「{ch}」")
-                common_t_order.append(cn)
-                common_c_positions.append(c_norm_list.index(cn))
-            else:
-                missing_cols.append(th)
+            missing_cols.append(th)
 
-    extra_cols = [ch for ch, cn in zip(c_non_empty, c_norm_list) if cn not in matched_c_norms]
+    extra_cols = [c_non_empty[c_idx] for c_idx in range(len(c_non_empty)) if c_idx not in used_c_indices]
+    common_c_positions = [t_to_c[t_idx] for t_idx in range(len(t_non_empty)) if t_idx in t_to_c]
 
     if missing_cols:
         diffs.append(
@@ -428,19 +437,22 @@ def _compare_headers_and_structure(
 def compare_embedded_excel_formats(
     tender_ast: DocumentAST,
     response_ast: DocumentAST,
+    target_lot: str | None = None,
 ) -> tuple[list[TemplateFormatComparison], list[DeterministicFinding]]:
     """Compare all embedded Excel templates in tender_ast against response_ast tables & embedded Excels."""
     if not tender_ast.embedded_spreadsheets:
         return [], []
 
-    target_lot = str(response_ast.metadata.get("target_lot") or "").strip().upper()
+    eff_lot = str(target_lot or response_ast.metadata.get("target_lot") or "").strip().upper()
     other_lot_prefixes: set[str] = set()
-    if target_lot and tender_ast.detected_lots:
+    if eff_lot and tender_ast.detected_lots:
         for ld in tender_ast.detected_lots:
             m = re.match(r"^([A-Z0-9]+)标段", ld)
-            if m and m.group(1).upper() != target_lot:
-                other_lot_prefixes.add(f"{m.group(1).upper()}标段")
-                other_lot_prefixes.add(f"标段{m.group(1).upper()}")
+            if m and m.group(1).upper() != eff_lot:
+                code = m.group(1).upper()
+                other_lot_prefixes.update(
+                    {f"{code}标段", f"标段{code}", f"分标{code}", f"标号：{code}", f"标号:{code}"}
+                )
 
     candidates = _collect_response_candidates(response_ast)
     comparisons: list[TemplateFormatComparison] = []
@@ -448,9 +460,52 @@ def compare_embedded_excel_formats(
     comp_counter = 0
 
     for xls in tender_ast.embedded_spreadsheets:
-        if other_lot_prefixes and any(op in (xls.breadcrumb or "") for op in other_lot_prefixes):
+        xls_lot_blob = f"{xls.breadcrumb or ''} {xls.context_text or ''} {xls.filename or ''}".upper()
+        if other_lot_prefixes and any(op in xls_lot_blob for op in other_lot_prefixes):
             continue
+
+        # Surface unparseable embedded spreadsheets so they are never silently ignored
+        if not xls.sheets and xls.parse_error:
+            comp_counter += 1
+            comp_id = f"tpl_{comp_counter:03d}"
+            err_msg = f"招标内嵌 Excel 附件《{xls.filename}》未能正常解析（{xls.parse_error}），请人工核对格式。"
+            comp = TemplateFormatComparison(
+                comparison_id=comp_id,
+                tender_attachment_id=xls.attachment_id,
+                tender_filename=xls.filename,
+                tender_sheet_name="解析失败",
+                tender_section=xls.breadcrumb or xls.context_text,
+                matched=False,
+                match_source="none",
+                status="missing",
+                diffs=[
+                    TemplateFormatDiff(
+                        diff_type="missing_table",
+                        severity="warning",
+                        message=err_msg,
+                    )
+                ],
+                summary=err_msg,
+            )
+            comparisons.append(comp)
+            findings.append(
+                DeterministicFinding(
+                    finding_id=f"det_tpl_{comp_counter:03d}",
+                    rule_type="template_format_mismatch",
+                    severity="warning",
+                    title=f"招标内嵌 Excel 附件解析受限：《{xls.filename}》",
+                    detail=err_msg,
+                    section_id="sec_0000",
+                    breadcrumb=xls.breadcrumb or "招标附件",
+                    page_hint=xls.page_hint or "未定位",
+                    snippet=xls.parse_error[:200],
+                )
+            )
+            continue
+
         for sheet in xls.sheets:
+            if other_lot_prefixes and any(op in (sheet.sheet_name or "").upper() for op in other_lot_prefixes):
+                continue
             if sheet.col_count < 2 or _is_pure_scoring_rubric_sheet(xls, sheet):
                 continue
 

@@ -265,6 +265,31 @@ git log --oneline -n 5
 
 ## 八、里程碑交接台账（Milestone Handover Log）
 
+### Milestone 8.1 — `v0.8.0` 缺陷复审与鲁棒性加固（2026-12-14）
+- **阶段目标**：对 `v0.8.0` 内嵌 Excel 提取/比对与双层多 Agent 评分引擎进行深度对抗性审查，彻底修复跨标段招标检索串标、加权总评分双倍乘权、表头列映射错位、重复子表头误报、非 Excel OLE2 误识别与 Windows 路径脱敏等高危缺陷，并补齐实时在线浏览器多视口深浅色交互验证。
+- **核心修复内容**：
+  1. **多标段招标检索防串标与真实需求精准召回（`backend/parsers/indexer.py` / `backend/agents/scoring_engine.py` / `backend/agents/worker_engine.py` / `backend/agents/master_agent.py`）**：
+     - 新增 `build_lot_excluded_section_ids` 并扩展 `SectionRetriever.search`（支持排除非目标标段与第五章合同样板、降权第二章纯评分表、加权目标标段与第三章采购需求、以及中文否定短语防误加分如 `功能需求` vs `非功能需求`）；
+     - 重构 `score_single_criterion` 的招标检索词构造与同义词扩展（不再直接拷贝 `scoring_rules` 导致只召回第二章评标表），并在切换/锁定 `target_lot` 时同步重跑确定性扫描与模板比对；在真实四标段招标书实测中将跨标段误召回从 24 处降至 **0 处**，精准召回 `C标段功能需求`、`非功能需求`、`免费维保`、`知识产权`、`投标报价要求` 等真实第三章需求节。
+  2. **加权评分数学防双倍乘权与评分表解析加固（`backend/agents/scoring_engine.py`）**：
+     - 修复双 Sheet 独立评分表兜底与 `_normalize_llm_scoring_plan` 在 `总评分表` 仅列权重（如 `50%/30%/20%`）或已加权分值（如 `50%/50`）时的双倍乘权数学缺陷（此前错误算作 `38/100`，现准确还原为 `100/100` 且与技术评分表原始分严格对齐）；
+     - 修复 `_extract_rows_from_table_grid` 在 `[评分维度, 权重, 原始满分, 说明]` 列序下误将 `权重` 列识别为指标名称（产生 `"50%"` 维度名）的列映射缺陷；升级 `extract_tender_scoring_candidates` 对 Word/PDF 评分表采用 `detect_effective_headers` 以支持首行合并标题横幅；修复百分比 `awarded_score`（`"80%"`）解析与 `estimated + None` 归一化为 `not_evaluable`；异常分支补齐 `record_item_finished` 遥测统计。
+  3. **Excel/OLE2 解析安全与双层表头/重复列比对加固（`backend/parsers/excel_parser.py` / `backend/parsers/docx_parser.py` / `backend/parsers/template_comparator.py`）**：
+     - 修复 `is_likely_spreadsheet_bytes` 误将 OLE2 `Package` 内嵌 `.docx/.pptx` 识别为 Excel 的缺陷，实现 MS-CFB 大小写不敏感流查找；新增 `_sanitize_filename` 剥离 Windows 反斜杠绝对路径防止在 POSIX 上泄露本地路径至 UI/HTML；
+     - 为 `_parse_xlsx_bytes` 新增基于 AST 的无缓存公式安全求值兜底（支持 `SUM`/`AVERAGE`/`MIN`/`MAX` 与单元格四则运算及 `%` 格式化）；新增 `detect_effective_headers` 组合双层合并表头（如 `不含税报价(元)-单价/合价`），并将 `template_comparator` 升级为基于列索引的一对一顺序匹配（彻底消除重复子表头误报 `column_order_mismatch` 与漏报删除重复列）；补齐内嵌 Excel 汇总行空单元格豁免、前导段落标题上下文继承及解析失败模板显式预警。
+  4. **前端界面、导出与路由边界加固（`ReportView.tsx` / `MasterChatPane.tsx` / `LiveRunView.tsx` / `EvidenceView.tsx` / `routers/projects.py` / `routers/chat_stream.py` / `exporters/*.py`）**：
+     - 修复 `ReportView` 含「待现场/待评」维度时 Hero 总分数字误标红与评级徽标冲突的问题，明确展示「已评得分率」；运行中锁定 `ScoringSlotBar` 上传与移除操作，移除独立评分表后输出对话引导提示；`EvidenceView` 显式呈现解析失败内嵌 Excel 提示；Word/Excel 导出直计制维度改显「直计」并统一中文章节编号，HTML 导出补齐评分项 `media_ids` 采集；`/outline`、`/sections`、`/media` 补齐源文件缺失兜底。
+- **涉及主要文件**：
+  - 后端：`backend/parsers/excel_parser.py`、`backend/parsers/docx_parser.py`、`backend/parsers/template_comparator.py`、`backend/parsers/indexer.py`、`backend/agents/scoring_engine.py`、`backend/agents/worker_engine.py`、`backend/agents/master_agent.py`、`backend/agents/report_agent.py`、`backend/routers/projects.py`、`backend/routers/chat_stream.py`、`backend/exporters/docx_exporter.py`、`backend/exporters/xlsx_exporter.py`、`backend/exporters/html_exporter.py`
+  - 前端：`frontend/src/components/ReportView.tsx`、`frontend/src/components/MasterChatPane.tsx`、`frontend/src/components/LiveRunView.tsx`、`frontend/src/components/EvidenceView.tsx`
+  - 测试与文档：`tests/test_excel_and_scoring.py`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npm run build)` TypeScript 检查与 Vite 生产构建零报错通过
+  - `.venv/bin/pytest -v` **22/22** 全量自动化测试通过（新增 4 组覆盖 OLE2 非 Excel 拦截/Windows 路径脱敏/无缓存公式求值、重复子表头/双层合并表头/解析失败模板、防双倍乘权/列映射/横幅表头与真实四标段零串标招标检索的回归测试）
+  - 真实 Headless Microsoft Edge CDP 实测本地在线服务（`1440×900` / `1024×768` / `900×700` × 浅色/深色共 6 组视口零横向溢出、0 JS 异常、Hero 评分卡配色正确、点击「评分明细」与「模板比对」交互切换、以及「移除独立评分表」实时更新与提示闭环）
+
+---
+
 ### Milestone 8 — `v0.8.0`（2026-12-14）
 - **阶段目标**：补齐两大核心能力——① **招标文件内嵌 Excel 附件提取与投标格式一致性比对**（自动提取 Word/PDF 中内嵌的报价表等 Excel 模板，并与投标文件正文表格或内嵌附件对比列数、表头、顺序、固定行项与填报完整性）；② **独立评分表上传区、三级评分体系构建与多 Agent 分工模拟评分**（支持上传独立 Excel 评分表、自动从招标文件提取或按行业惯例构思，覆盖「总评分表含加权/报价/POC」与「技术评分表」，由多 Agent 分工联合检索招标与投标内容打分，并在报告顶部醒目展示评分情况与最终评分）。
 - **核心变更内容**：

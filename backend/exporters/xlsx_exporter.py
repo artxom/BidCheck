@@ -175,11 +175,16 @@ def build_xlsx_checklist(proj: ProjectDetail) -> Path:
                 c.font = hdr_font
                 c.alignment = Alignment(horizontal="center", vertical="center")
             for ds in ss.dimension_summaries:
+                wt_lbl = (
+                    f"{int(round(ds.weight * 100))}%"
+                    if (ss.scoring_mode == "weighted" and ds.weight < 0.999)
+                    else "直计"
+                )
                 ws3.append([
                     ds.name,
                     ds.raw_scored,
                     ds.raw_max_score,
-                    f"{int(round(ds.weight * 100))}%",
+                    wt_lbl,
                     ds.weighted_score,
                     ds.weighted_max_score,
                     f"{ds.score_rate_pct}%",

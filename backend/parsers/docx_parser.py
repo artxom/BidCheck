@@ -658,6 +658,8 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                 if imgs:
                     current_section.media_ids.extend(imgs)
 
+                prev_para = current_section.paragraphs[-1][:90] if current_section.paragraphs else ""
+                xls_ctx = txt or (f"{prev_para} | {current_section.title}" if prev_para else current_section.title)
                 xls_ids = _extract_embedded_spreadsheets_from_element(
                     block,
                     embedded_rels,
@@ -667,7 +669,7 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                     xls_counter,
                     current_section.section_id,
                     current_section.breadcrumb,
-                    context_text=txt or current_section.title,
+                    context_text=xls_ctx,
                 )
                 if xls_ids:
                     current_section.embedded_spreadsheets.extend(xls_ids)
@@ -693,6 +695,10 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                 current_section.tables.append(tbl_block)
                 current_section.char_count += len(tbl_block.markdown)
 
+                prev_para_tbl = current_section.paragraphs[-1][:90] if current_section.paragraphs else ""
+                tbl_xls_ctx = (
+                    f"{prev_para_tbl} | {current_section.title}" if prev_para_tbl else current_section.title
+                )
                 xls_ids = _extract_embedded_spreadsheets_from_element(
                     block,
                     embedded_rels,
@@ -702,7 +708,7 @@ def parse_docx(file_path: str | Path, doc_role: str, doc_id: str) -> DocumentAST
                     xls_counter,
                     current_section.section_id,
                     current_section.breadcrumb,
-                    context_text=current_section.title,
+                    context_text=tbl_xls_ctx,
                 )
                 if xls_ids:
                     current_section.embedded_spreadsheets.extend(xls_ids)

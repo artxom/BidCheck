@@ -24,6 +24,7 @@ from backend.parsers.indexer import (
     build_response_outline_summary,
     build_tender_digest,
     parse_and_cache_document,
+    run_deterministic_scanners,
 )
 from backend.parsers.models import DocumentAST, EmbeddedSpreadsheet
 from backend.schemas import CATEGORY_LABELS, ChatMessage, ChecklistItem, ProjectDetail, ScoringPlan
@@ -311,6 +312,7 @@ async def generate_inspection_plan(
     if current_task and existing_task is not current_task:
         _register_task(project_id, current_task)
 
+    eff_lot_hint = (target_lot_override or "").strip().upper() or proj.target_lot or None
     tender_ast = await asyncio.to_thread(
         parse_and_cache_document,
         proj.tender_doc.metadata.get("source_path", ""),
@@ -323,6 +325,8 @@ async def generate_inspection_plan(
         "response",
         proj.response_doc.doc_id,
         tender_ast,
+        False,
+        eff_lot_hint,
     )
 
     detected_lot = (
@@ -374,6 +378,10 @@ async def generate_inspection_plan(
         )
 
         final_lot = str(plan_json.get("target_lot") or detected_lot or "").strip().upper()
+        if final_lot and final_lot != (detected_lot or ""):
+            await asyncio.to_thread(
+                run_deterministic_scanners, response_ast, tender_ast, final_lot
+            )
         raw_items = plan_json.get("items") or []
         valid_cats = set(CATEGORY_LABELS.keys())
 
@@ -570,8 +578,11 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
             await EVENT_BUS.emit(project_id, "chat_message", reply.model_dump())
             return reply
         started = launch_background_inspection(project_id, recheck_only=False)
+        chk_cnt = sum(1 for i in proj.checklist if i.enabled)
+        sc_cnt = sum(1 for c in (proj.scoring_plan.criteria if proj.scoring_plan else []) if c.enabled)
+        sc_part = f" · 评分 `{sc_cnt}` 项" if sc_cnt > 0 else ""
         txt = (
-            f"已开始并发核查（`{sum(1 for i in proj.checklist if i.enabled)}` 项）。"
+            f"已开始并发核查（核查 `{chk_cnt}` 项{sc_part}）。"
             if started
             else "核查正在进行中。"
         )
@@ -620,8 +631,13 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
         )
     scoring_ctx = ""
     if proj.scoring_plan:
+        is_w = proj.scoring_plan.scoring_mode == "weighted"
         dims_str = " / ".join(
-            f"{d.name}({d.weighted_max_score:g}分, 权重{int(round(d.weight*100))}%)"
+            (
+                f"{d.name}({d.weighted_max_score:g}分, 权重{int(round(d.weight*100))}%)"
+                if is_w and d.weight < 0.999
+                else f"{d.name}({d.weighted_max_score:g}分)"
+            )
             for d in proj.scoring_plan.overall_dimensions
         )
         scoring_ctx = f"【评分体系 ({proj.scoring_plan.source_label})】: {dims_str}\n"
