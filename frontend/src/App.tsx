@@ -238,6 +238,9 @@ export const App: React.FC = () => {
       setActiveProject((prev) =>
         prev && prev.id === projId ? { ...prev, checklist: payload.items } : prev,
       );
+      setSelectedItem((prev) =>
+        prev ? payload.items.find((i) => i.item_id === prev.item_id) ?? null : null,
+      );
       refreshProjectList();
       api.getProject(projId).then((r) => {
         setActiveProject((cur) =>
@@ -269,8 +272,8 @@ export const App: React.FC = () => {
       );
       setSelectedCriterion((prev) =>
         prev
-          ? nextPlan.criteria.find((c) => c.criterion_id === prev.criterion_id) ?? prev
-          : prev,
+          ? nextPlan.criteria.find((c) => c.criterion_id === prev.criterion_id) ?? null
+          : null,
       );
     });
 
@@ -404,6 +407,7 @@ export const App: React.FC = () => {
 
   const handleTriggerPlan = async (targetLot?: string) => {
     if (!activeProject) return;
+    setInspectorTab('live');
     try {
       await api.triggerPlan(activeProject.id, targetLot, true);
     } catch (err) {

@@ -697,10 +697,44 @@ def _is_valid_zip_bytes(raw_bytes: bytes) -> bool:
     if not raw_bytes.startswith(ZIP_MAGIC):
         return False
     try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r"):
-            return True
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            infos = zf.infolist()
+            return bool(infos) and min(info.header_offset for info in infos) == 0
     except Exception:
         return False
+
+
+def _trim_zip_by_eocd(raw_bytes: bytes) -> bytes | None:
+    """Trim trailing non-ZIP footer bytes after the ZIP End of Central Directory record."""
+    pos = len(raw_bytes)
+    while True:
+        eocd = raw_bytes.rfind(b"PK\x05\x06", 0, pos)
+        if eocd == -1:
+            return None
+        if eocd + 22 <= len(raw_bytes):
+            comment_len = struct.unpack_from("<H", raw_bytes, eocd + 20)[0]
+            end = eocd + 22 + comment_len
+            if end <= len(raw_bytes):
+                trimmed = raw_bytes[:end]
+                if _is_valid_zip_bytes(trimmed):
+                    return trimmed
+        pos = eocd
+
+
+_KNOWN_NON_SPREADSHEET_EXTS = {
+    ".pdf",
+    ".txt",
+    ".rtf",
+    ".doc",
+    ".ppt",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".bmp",
+    ".eml",
+    ".msg",
+}
 
 
 def _unwrap_ole10_native(stream_bytes: bytes) -> tuple[str, bytes] | None:
@@ -752,24 +786,26 @@ def _unwrap_ole10_native(stream_bytes: bytes) -> tuple[str, bytes] | None:
                     if 0 < data_len <= len(stream_bytes) - pos:
                         payload = stream_bytes[pos : pos + data_len]
                         label_ext = Path(parsed_label).suffix.lower() if parsed_label else ""
-                        if label_ext in (".xlsx", ".xlsm", ".docx", ".pptx"):
-                            magic_ok = payload.startswith(ZIP_MAGIC)
+                        is_ole2 = payload.startswith(OLE2_MAGIC) and len(payload) >= 512
+                        if label_ext in (".xlsx", ".xlsm", ".docx", ".pptx", ".zip"):
+                            magic_ok = _is_valid_zip_bytes(payload)
                         elif label_ext == ".xls":
-                            magic_ok = payload.startswith(OLE2_MAGIC) or payload.startswith(ZIP_MAGIC)
+                            magic_ok = is_ole2 or _is_valid_zip_bytes(payload)
                         elif label_ext == ".csv":
                             magic_ok = b"\x00" not in payload[:512]
-                        elif label_ext:
+                        elif label_ext in _KNOWN_NON_SPREADSHEET_EXTS:
                             magic_ok = True
                         else:
-                            magic_ok = payload.startswith(ZIP_MAGIC) or payload.startswith(OLE2_MAGIC)
+                            # Missing or arbitrary dotted suffix (e.g. "附件1.报价表" / "模板v1.2"): require real magic
+                            magic_ok = _is_valid_zip_bytes(payload) or is_ole2
 
                         if magic_ok:
-                            default_ext = ".xls" if payload.startswith(OLE2_MAGIC) else ".xlsx"
+                            default_ext = ".xls" if is_ole2 else ".xlsx"
                             return _sanitize_filename(parsed_label, f"embedded{default_ext}"), payload
     except Exception:
         pass
 
-    # Offset-tolerant fallback: scan for ZIP (.xlsx/.xlsm) or OLE2 (.xls) magic while preserving parsed_label
+    # Offset-tolerant fallback: scan for valid ZIP (.xlsx/.xlsm) or OLE2 (.xls) magic while preserving parsed_label
     label_ext = Path(parsed_label).suffix.lower() if parsed_label else ""
     magic_order = (
         ((OLE2_MAGIC, ".xls"), (ZIP_MAGIC, ".xlsx"))
@@ -777,23 +813,41 @@ def _unwrap_ole10_native(stream_bytes: bytes) -> tuple[str, bytes] | None:
         else ((ZIP_MAGIC, ".xlsx"), (OLE2_MAGIC, ".xls"))
     )
     for magic, ext in magic_order:
-        idx = stream_bytes.find(magic, search_start)
-        if idx == -1 and search_start > 4:
-            idx = stream_bytes.find(magic, 4)
-        if idx == -1:
-            continue
+        scan_ranges = [(search_start, len(stream_bytes))]
+        if search_start > 4:
+            scan_ranges.append((4, search_start))
 
-        payload_slice = stream_bytes[idx:]
-        if idx >= 4:
-            cand_len = struct.unpack_from("<I", stream_bytes, idx - 4)[0]
-            min_len = 512 if magic == OLE2_MAGIC else 32
-            if min_len <= cand_len <= len(stream_bytes) - idx:
-                cand_slice = stream_bytes[idx : idx + cand_len]
-                if magic == OLE2_MAGIC or _is_valid_zip_bytes(cand_slice):
-                    payload_slice = cand_slice
+        for range_start, range_end in scan_ranges:
+            cursor = range_start
+            while cursor < range_end:
+                idx = stream_bytes.find(magic, cursor, range_end)
+                if idx == -1:
+                    break
+                cursor = idx + 1
 
-        resolved_name = _sanitize_filename(parsed_label, f"embedded{ext}")
-        return resolved_name, payload_slice
+                resolved_payload: bytes | None = None
+                if idx >= 4:
+                    cand_len = struct.unpack_from("<I", stream_bytes, idx - 4)[0]
+                    min_len = 512 if magic == OLE2_MAGIC else 32
+                    if min_len <= cand_len <= len(stream_bytes) - idx:
+                        cand_slice = stream_bytes[idx : idx + cand_len]
+                        if magic == OLE2_MAGIC or _is_valid_zip_bytes(cand_slice):
+                            resolved_payload = cand_slice
+
+                if resolved_payload is None:
+                    tail_slice = stream_bytes[idx:]
+                    if magic == OLE2_MAGIC:
+                        if len(tail_slice) >= 512:
+                            resolved_payload = tail_slice
+                    else:
+                        if _is_valid_zip_bytes(tail_slice):
+                            resolved_payload = tail_slice
+                        else:
+                            resolved_payload = _trim_zip_by_eocd(tail_slice)
+
+                if resolved_payload is not None:
+                    resolved_name = _sanitize_filename(parsed_label, f"embedded{ext}")
+                    return resolved_name, resolved_payload
     return None
 
 

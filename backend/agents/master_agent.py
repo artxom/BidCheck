@@ -332,8 +332,8 @@ async def generate_inspection_plan(
 
     detected_lot = (
         (target_lot_override or "").strip().upper()
-        or response_ast.metadata.get("target_lot", "")
         or proj.target_lot
+        or response_ast.metadata.get("target_lot", "")
     )
 
     if not LLM_GATEWAY.has_configured_key("master"):
@@ -618,6 +618,15 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
         return reply
 
     if clean_input in ("生成清单", "生成检查计划", "重新规划", "重新生成计划"):
+        if is_project_running(project_id):
+            busy_reply = append_message(
+                project_id,
+                "assistant",
+                "当前已有任务正在运行中，请等待完成或先点击停止后再重新规划。",
+                msg_type="text",
+            )
+            await EVENT_BUS.emit(project_id, "chat_message", busy_reply.model_dump())
+            return busy_reply
         return await generate_inspection_plan(project_id)
 
     if clean_input in ("复检", "复检问题项", "仅复检问题项", "复查问题项", "重新检查未通过项"):

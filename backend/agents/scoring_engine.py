@@ -42,6 +42,7 @@ SCORING_SECTION_HINTS = (
     "评标方法",
     "评标办法",
     "评分标准",
+    "评分办法",
     "评分表",
     "评分细则",
     "评定方法",
@@ -49,8 +50,12 @@ SCORING_SECTION_HINTS = (
     "评审办法",
     "综合评分",
     "打分标准",
+    "打分表",
     "权重",
 )
+SCORING_VALUE_COL_HINTS = ("分值", "分数", "权重", "满分", "最高分", "配分", "得分", "占比")
+SCORING_CRIT_COL_HINTS = ("评分", "评审", "打分", "指标", "标准", "细则", "维度", "评标", "考核", "评价")
+TEMPLATE_NON_SCORING_HDRS = ("单价", "合价", "总价", "数量", "税率", "偏离", "规格", "型号")
 
 PRICE_HINTS = ("报价", "价格", "投标总价", "竞标报价", "费用", "经济标")
 POC_HINTS = ("poc", "现场演示", "系统演示", "实操测试", "原型演示", "答辩", "演示测试")
@@ -153,13 +158,13 @@ def _extract_rows_from_table_grid(
     rule_col = -1
 
     for idx, h in enumerate(hdrs):
-        if any(k in h for k in ("分值", "满分", "分数", "得分", "配分")):
+        if any(k in h for k in ("分值", "满分", "最高分", "分数", "得分", "配分")):
             if score_col == -1:
                 score_col = idx
         elif "权重" in h or "占比" in h:
             if weight_col == -1:
                 weight_col = idx
-        elif any(k in h for k in ("评分标准", "评分细则", "评审标准", "评标标准", "打分标准", "标准", "说明", "内容")):
+        elif any(k in h for k in ("评分标准", "评分细则", "评审标准", "评标标准", "打分标准", "打分细则", "标准", "说明", "内容")):
             if rule_col == -1:
                 rule_col = idx
         elif any(k in h for k in ("一级指标", "评分大类", "评分维度", "评审维度", "评审类别", "类别", "分类", "维度")):
@@ -193,6 +198,7 @@ def _extract_rows_from_table_grid(
 
     extracted: list[dict[str, Any]] = []
     last_cat = ""
+    last_cat_weight: float | None = None
     for r in rows[header_row_idx + 1 :]:
         row_joined = " ".join(c.strip() for c in r if c.strip())
         if not row_joined:
@@ -203,15 +209,10 @@ def _extract_rows_from_table_grid(
             ):
                 continue
 
-        cat_val = r[cat_col].strip() if (0 <= cat_col < len(r)) else ""
-        if cat_val:
-            last_cat = cat_val
-        elif last_cat:
-            cat_val = last_cat
-
-        title_val = r[title_col].strip() if (0 <= title_col < len(r)) else ""
-        if not title_val and cat_val:
-            title_val = cat_val
+        raw_cat_val = r[cat_col].strip() if (0 <= cat_col < len(r)) else ""
+        raw_title_val = r[title_col].strip() if (0 <= title_col < len(r)) else ""
+        cat_val = raw_cat_val or last_cat
+        title_val = raw_title_val or cat_val
         if not title_val:
             continue
 
@@ -223,6 +224,17 @@ def _extract_rows_from_table_grid(
             weight_val = _parse_float(r[weight_col])
             if weight_val is not None and weight_val > 1.0 and weight_val <= 100.0:
                 weight_val = weight_val / 100.0
+
+        # Forward-fill category & dimension-level weight across unmerged continuation rows,
+        # while avoiding propagating weight from a category-only summary row onto its children.
+        if raw_cat_val:
+            last_cat = raw_cat_val
+            if raw_title_val and raw_title_val != raw_cat_val and 0 <= cat_col != title_col:
+                last_cat_weight = weight_val
+            else:
+                last_cat_weight = None
+        elif weight_val is None and last_cat_weight is not None and 0 <= cat_col != title_col:
+            weight_val = last_cat_weight
 
         score_val = explicit_score_val
         if score_val is None and weight_val is not None:
@@ -286,22 +298,24 @@ def extract_tender_scoring_candidates(
             table_headers_cache[tbl.table_id] = (h_idx, eff_hdrs)
             hdr_blob = " ".join(eff_hdrs)
             if (
-                any(k in hdr_blob for k in ("分值", "权重", "满分", "配分", "得分"))
-                and any(k in hdr_blob for k in ("评分", "评审", "指标", "标准", "细则", "维度", "评标"))
+                any(k in hdr_blob for k in SCORING_VALUE_COL_HINTS)
+                and any(k in hdr_blob for k in SCORING_CRIT_COL_HINTS)
             ):
                 table_matches = True
 
-        xls_matches = False
+        matched_xls_ids: set[str] = set()
         for xid in sec.embedded_spreadsheets:
             xobj = xls_by_id.get(xid)
             if not xobj:
                 continue
             xls_meta_blob = f"{xobj.filename} {xobj.context_text} {' '.join(sh.sheet_name for sh in xobj.sheets)}"
             if any(h in xls_meta_blob for h in SCORING_SECTION_HINTS):
-                xls_matches = True
-                break
+                matched_xls_ids.add(xid)
+                continue
             for sh in xobj.sheets:
                 sh_hdr_blob = " ".join(sh.headers)
+                if any(k in sh_hdr_blob for k in TEMPLATE_NON_SCORING_HDRS):
+                    continue
                 sh_banner_blob = " ".join(
                     c.strip()
                     for r in sh.rows[: sh.header_row_idx]
@@ -309,14 +323,13 @@ def extract_tender_scoring_candidates(
                     if c.strip()
                 )
                 if any(h in sh_banner_blob for h in SCORING_SECTION_HINTS) or (
-                    any(k in sh_hdr_blob for k in ("分值", "权重", "满分", "配分", "得分"))
-                    and any(k in sh_hdr_blob for k in ("评分", "评审", "指标", "标准", "细则", "维度", "评标"))
+                    any(k in sh_hdr_blob for k in SCORING_VALUE_COL_HINTS)
+                    and any(k in sh_hdr_blob for k in SCORING_CRIT_COL_HINTS)
                 ):
-                    xls_matches = True
+                    matched_xls_ids.add(xid)
                     break
-            if xls_matches:
-                break
 
+        xls_matches = bool(matched_xls_ids)
         if not (sec_matches or table_matches or xls_matches):
             continue
 
@@ -332,9 +345,13 @@ def extract_tender_scoring_candidates(
             if rows_found:
                 det_rows.extend(rows_found)
         for xid in sec.embedded_spreadsheets:
+            if not sec_matches and xid not in matched_xls_ids:
+                continue
             xobj = xls_by_id.get(xid)
             if xobj:
                 for sh in xobj.sheets[:6]:
+                    if not sec_matches and any(k in " ".join(sh.headers) for k in TEMPLATE_NON_SCORING_HDRS):
+                        continue
                     sec_lines.append(
                         f"\n[内嵌评分Excel {xobj.filename} / {sh.sheet_name}]:\n{sh.markdown[:7000]}"
                     )
@@ -403,6 +420,7 @@ def _build_plan_from_det_rows(
     use_merged_dim_weights = False
     merged_bucket_already_weighted = False
     rows_already_weighted = False
+    preserve_explicit_direct_points = False
 
     if wt_rows:
         naive_wt_sum = sum(float(r["weight"]) for r in wt_rows)
@@ -422,7 +440,7 @@ def _build_plan_from_det_rows(
         if (
             has_multi_row_merged_wt
             and naive_wt_sum > 1.15
-            and 0.85 <= distinct_wt_sum <= 1.15
+            and 0.0 < distinct_wt_sum <= 1.15
         ):
             use_merged_dim_weights = True
             bucket_raw_sums = [
@@ -446,6 +464,12 @@ def _build_plan_from_det_rows(
                 and all(abs(float(r["max_score"]) - float(r["weight"]) * 100.0) <= 3.0 for r in wt_rows)
             )
             rows_already_weighted = no_explicit_scores or scores_match_weighted_100
+            # When detailed sub-criteria already specify direct points (e.g. 35/35%, 25/25%, 20/20%, 20/20%),
+            # keep those exact point scales so worker LLMs don't clash with scoring_rules text ("得30-35分").
+            has_sub_criteria = any(len(b) >= 2 for b in dim_buckets.values())
+            preserve_explicit_direct_points = (
+                scores_match_weighted_100 and not no_explicit_scores and has_sub_criteria
+            )
 
     for dtype, dim_id, dim_name in dim_order:
         bucket = dim_buckets[dtype]
@@ -456,7 +480,7 @@ def _build_plan_from_det_rows(
         crit_rows_with_scores: list[tuple[dict[str, Any], float]] = []
         raw_sum = round(sum(float(r["max_score"]) for r in bucket), 2)
 
-        if not wt_rows:
+        if not wt_rows or preserve_explicit_direct_points:
             dim_raw = raw_sum
             dim_weight = 1.0
             dim_w_max = raw_sum
@@ -1013,7 +1037,8 @@ def _build_plan_from_uploaded_workbook_fallback(
         is_specific_subsheet = any(
             k in sname_low for k in ("技术", "商务", "资信", "报价", "价格", "poc", "演示")
         )
-        if ("总" in sname or "汇总" in sname or (has_weights and not is_specific_subsheet)) and "技术" not in sname:
+        is_overall_name = any(k in sname for k in ("总", "汇总", "综合", "概览", "主表"))
+        if (is_overall_name or has_weights) and not is_specific_subsheet:
             overall_sheet_rows.extend(rows_found)
         elif "技术" in sname:
             tech_sheet_rows.extend(rows_found)
@@ -1145,8 +1170,16 @@ def _build_plan_from_uploaded_workbook_fallback(
             if sheet_dtype == "other":
                 row_dtypes = [_infer_dim_type(r["title"], r.get("category", "")) for r in other_rows]
                 non_other = [dt for dt in row_dtypes if dt != "other"]
-                if non_other and len(set(non_other)) == 1:
-                    sheet_dtype = non_other[0]
+                if non_other:
+                    counts: dict[str, int] = {}
+                    for dt in non_other:
+                        counts[dt] = counts.get(dt, 0) + 1
+                    top_dt, top_cnt = max(counts.items(), key=lambda kv: kv[1])
+                    has_unfilled_top = any(
+                        d.dim_type == top_dt and d.dim_id not in detailed_dim_ids for d in dimensions
+                    )
+                    if len(counts) == 1 or (top_cnt * 2 >= len(non_other) and has_unfilled_top):
+                        sheet_dtype = top_dt  # type: ignore[assignment]
 
             stem = _clean_sheet_stem(other_sname)
             matched_dim: OverallScoringDimension | None = None
@@ -1170,16 +1203,25 @@ def _build_plan_from_uploaded_workbook_fallback(
                     _append_detailed_criterion(matched_dim, r)
                 detailed_dim_ids.add(matched_dim.dim_id)
             else:
-                # Mixed or extra sub-sheet: route each row to a matching dimension by inferred dim_type, or create one
+                # Mixed or extra sub-sheet: route rows only to unfilled matching dimensions, else create an extra dim
                 unmatched_rows: list[dict[str, Any]] = []
                 for r in other_rows:
                     r_dt = _infer_dim_type(r["title"], r.get("category", ""))
-                    r_dim = next((d for d in dimensions if r_dt != "other" and d.dim_type == r_dt), None)
+                    r_dim = next(
+                        (
+                            d
+                            for d in dimensions
+                            if r_dt != "other" and d.dim_type == r_dt and d.dim_id not in detailed_dim_ids
+                        ),
+                        None,
+                    )
                     if r_dim is not None:
                         _append_detailed_criterion(r_dim, r)
-                        detailed_dim_ids.add(r_dim.dim_id)
                     else:
                         unmatched_rows.append(r)
+                for dim_chk in dimensions:
+                    if any(c.dimension_id == dim_chk.dim_id for c in criteria):
+                        detailed_dim_ids.add(dim_chk.dim_id)
                 if unmatched_rows:
                     extra_sum = round(sum(float(r["max_score"]) for r in unmatched_rows), 2)
                     extra_dim = OverallScoringDimension(

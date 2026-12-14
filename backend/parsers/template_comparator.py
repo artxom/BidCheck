@@ -21,8 +21,11 @@ PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
-SCORING_ONLY_HINTS = ("评分表", "评分标准", "评分细则", "评标办法", "评标方法", "打分表")
+SCORING_ONLY_HINTS = ("评分表", "评分标准", "评分细则", "评标办法", "评标方法", "打分表", "评分办法", "评审标准")
+SCORING_VALUE_COL_HINTS = ("分值", "分数", "权重", "满分", "最高分", "配分", "得分", "占比")
+SCORING_CRIT_COL_HINTS = ("评分", "评审", "打分", "指标", "标准", "细则", "维度", "评标", "考核", "评价")
 TEMPLATE_FORCE_HINTS = ("报价", "偏离", "满足", "清单", "响应", "模板", "格式", "明细", "人员", "业绩", "硬件", "配置")
+GENERIC_SHEET_NAME_RE = re.compile(r"^(sheet\s*\d+|工作表\s*\d+|表\s*\d+)$", re.IGNORECASE)
 FATAL_TEMPLATE_HINTS = ("报价", "开标一览", "价格", "分项", "偏离", "满足情况")
 GENERIC_HEADERS = {"序号", "编号", "备注", "说明", "no", "id"}
 SUMMARY_ROW_PREFIXES = ("合计", "总计", "小计", "总报价", "项目报价", "大写", "小写", "税后", "含税")
@@ -105,17 +108,22 @@ def _extract_fixed_row_labels(rows: list[list[str]], header_row_idx: int) -> lis
 def _is_pure_scoring_rubric_sheet(xls: EmbeddedSpreadsheet, sheet: EmbeddedSpreadsheetSheet) -> bool:
     """Avoid treating an embedded buyer scoring rubric as a bidder fill-in template."""
     sheet_name = sheet.sheet_name or ""
-    if any(k in sheet_name for k in TEMPLATE_FORCE_HINTS):
-        return False
     hdr_blob = " ".join(sheet.headers)
     has_scoring_sheet_name = any(k in sheet_name for k in SCORING_ONLY_HINTS)
-    has_template_hdr = any(k in hdr_blob for k in ("单价", "合价", "总价", "报价", "数量", "税率", "偏离"))
+    has_template_hdr = any(k in hdr_blob for k in ("单价", "合价", "总价", "数量", "税率", "偏离", "规格", "型号"))
     has_scoring_cols = (
         not has_template_hdr
-        and any(k in hdr_blob for k in ("分值", "权重", "满分", "配分", "得分"))
-        and any(k in hdr_blob for k in ("评分", "评审", "指标", "标准", "细则", "维度", "评标"))
+        and any(k in hdr_blob for k in SCORING_VALUE_COL_HINTS)
+        and any(k in hdr_blob for k in SCORING_CRIT_COL_HINTS)
     )
-    if has_scoring_sheet_name or has_scoring_cols:
+    if (has_scoring_sheet_name and not has_template_hdr) or has_scoring_cols:
+        return True
+    if any(k in sheet_name for k in TEMPLATE_FORCE_HINTS):
+        return False
+    banner_blob = " ".join(
+        c.strip() for r in sheet.rows[: sheet.header_row_idx] for c in r if c.strip()
+    )
+    if not has_template_hdr and any(k in banner_blob for k in SCORING_ONLY_HINTS):
         return True
     title_blob = f"{xls.filename} {xls.context_text} {xls.breadcrumb}"
     if any(k in title_blob for k in TEMPLATE_FORCE_HINTS):
@@ -224,6 +232,15 @@ def _score_candidate_match(
     t_ctx = f"{tender_xls.filename} {tender_sheet.sheet_name} {tender_xls.context_text} {tender_xls.breadcrumb}"
     ctx_sim = _jaccard(_char_bigrams(t_ctx), _char_bigrams(cand.context_text))
 
+    # Direct sheet-name alignment bonus (prevents long shared workbook paths from diluting distinct sheet names)
+    sheet_bonus = 0.0
+    sname_raw = (tender_sheet.sheet_name or "").strip()
+    if sname_raw and not GENERIC_SHEET_NAME_RE.match(sname_raw):
+        sname_norm = _norm_header(sname_raw)
+        cand_ctx_norm = _norm_header(cand.context_text)
+        if len(sname_norm) >= 2 and sname_norm in cand_ctx_norm:
+            sheet_bonus = 0.08
+
     # Row label overlap (for fixed-row templates like 报价明细表)
     cand_row_labels = _extract_fixed_row_labels(cand.rows, cand.header_row_idx)
     t_r_set = {_norm_header(x) for x in tender_row_labels}
@@ -235,7 +252,7 @@ def _score_candidate_match(
 
     # Mild bonus if response also provided an embedded Excel
     src_bonus = 0.05 if cand.source == "embedded_excel" else 0.0
-    return hdr_sim * 0.62 + ctx_sim * 0.23 + row_sim * 0.15 + src_bonus
+    return hdr_sim * 0.62 + ctx_sim * 0.23 + row_sim * 0.15 + src_bonus + sheet_bonus
 
 
 def _compare_headers_and_structure(
@@ -505,8 +522,35 @@ def compare_embedded_excel_formats(
     eligible_pairs.sort(key=lambda pair: (-pair[0], pair[1], pair[2]))
     assigned_match: dict[int, tuple[int, float]] = {}
     claimed_candidates: set[int] = set()
+
+    def _is_duplicate_of_matched_sibling(task_idx: int, cand_idx: int, sim: float) -> bool:
+        """Prevent a duplicate response copy (e.g. embedded + pasted Word table) of an already-matched
+        tender sheet from falsely satisfying an omitted sibling sheet with identical headers."""
+        this_sheet = ordered_tasks[task_idx][2]
+        if this_sheet is None:
+            return False
+        this_norm = _norm_header(this_sheet.sheet_name or "")
+        cand_ctx_norm = _norm_header(candidates[cand_idx].context_text)
+        if this_norm and not GENERIC_SHEET_NAME_RE.match(this_sheet.sheet_name or "") and this_norm in cand_ctx_norm:
+            return False
+        for other_idx in assigned_match:
+            other_sheet = ordered_tasks[other_idx][2]
+            if other_sheet is None:
+                continue
+            other_raw = (other_sheet.sheet_name or "").strip()
+            if not other_raw or GENERIC_SHEET_NAME_RE.match(other_raw):
+                continue
+            other_norm = _norm_header(other_raw)
+            if len(other_norm) < 3 or other_norm == this_norm or (this_norm and other_norm in this_norm):
+                continue
+            if other_norm in cand_ctx_norm and sim_matrix.get((other_idx, cand_idx), 0.0) > sim + 0.08:
+                return True
+        return False
+
     for sim, task_idx, cand_idx in eligible_pairs:
         if task_idx in assigned_match or cand_idx in claimed_candidates:
+            continue
+        if _is_duplicate_of_matched_sibling(task_idx, cand_idx, sim):
             continue
         assigned_match[task_idx] = (cand_idx, sim)
         claimed_candidates.add(cand_idx)

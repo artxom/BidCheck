@@ -565,10 +565,14 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
           <div className="space-y-3.5">
             {project.messages.map((m: ChatMessage, msgIdx: number) => {
               const isUser = m.role === 'user';
-              const hasReport = Boolean(project.report) || project.stage === 'completed';
-              const hasNewerPlan = project.messages
-                .slice(msgIdx + 1)
-                .some((later) => later.msg_type === 'plan_card');
+              const laterMessages = project.messages.slice(msgIdx + 1);
+              const hasNewerPlan = laterMessages.some((later) => later.msg_type === 'plan_card');
+              const hasNewerReplanPrompt = laterMessages.some(
+                (later) => later.msg_type === 'plan_card' || Boolean(later.meta?.offer_replan),
+              );
+              const hasReportAfterPlan =
+                laterMessages.some((later) => later.msg_type === 'report_ready') ||
+                (project.stage === 'completed' && !hasNewerPlan);
               return (
                 <div key={m.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
                   <div
@@ -595,10 +599,10 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
                         <div className="mt-2.5 pt-2.5 border-t border-black/[0.07] dark:border-white/[0.08] flex items-center gap-2">
                           <button
                             type="button"
-                            disabled={isRunning}
+                            disabled={isRunning || sendingChat}
                             onClick={() => onTriggerPlan(project.target_lot || undefined)}
                             className={`h-[27px] px-3 rounded-[6px] disabled:opacity-45 text-[12px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] ${
-                              hasNewerPlan
+                              hasNewerReplanPrompt
                                 ? 'macos-btn-secondary text-[#1D1D1F] dark:text-[#F5F5F7]'
                                 : 'macos-btn-primary'
                             }`}
@@ -691,17 +695,17 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
                             disabled={isRunning}
                             onClick={() => onStartRun(false)}
                             className={`h-[27px] px-3 rounded-[6px] disabled:opacity-45 text-[12px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] ${
-                              hasReport
+                              hasReportAfterPlan
                                 ? 'macos-btn-secondary text-[#1D1D1F] dark:text-[#F5F5F7]'
                                 : 'macos-btn-primary'
                             }`}
                           >
-                            {hasReport ? (
+                            {hasReportAfterPlan ? (
                               <RotateCcw className="w-3 h-3" />
                             ) : (
                               <Play className="w-3 h-3 fill-current" />
                             )}
-                            <span>{hasReport ? '重新核查' : '开始核查'}</span>
+                            <span>{hasReportAfterPlan ? '重新核查' : '开始核查'}</span>
                           </button>
                         )}
                         <button

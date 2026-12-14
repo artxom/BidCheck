@@ -350,8 +350,11 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
             )
             or (
                 c.score_status == "estimated"
-                and c.awarded_score is not None
-                and c.awarded_score <= 0.0
+                and (
+                    c.awarded_score is None
+                    or c.awarded_score <= 0.0
+                    or (c.max_score > 0 and c.awarded_score < c.max_score * 0.65)
+                )
             )
         ]
     else:
@@ -370,11 +373,7 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
     await EVENT_BUS.sync_and_broadcast_telemetry(
         project_id,
         stage="inspecting",
-        stage_label=(
-            f"核查评分 0/{len(target_items) + len(target_scoring)}"
-            if recheck_only
-            else f"核查评分 {already_done}/{total_enabled}"
-        ),
+        stage_label=f"核查评分 {already_done}/{total_enabled}",
         completed_items=already_done,
         total_items=total_enabled,
     )

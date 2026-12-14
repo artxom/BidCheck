@@ -265,6 +265,34 @@ git log --oneline -n 5
 
 ## 八、里程碑交接台账（Milestone Handover Log）
 
+### Milestone 8.3 — `v0.8.0` 二轮对抗审查加固与真机浏览器实测闭环（2026-12-14）
+- **阶段目标**：对 Milestone 8.2 实施全面对抗性代码与实机浏览器审查，修复 10 处隐蔽边界缺陷，涵盖 `\x01Ole10Native` 含点中文文件名与截断/伪造 ZIP 魔数逃逸、多 Sheet 同表头副本防误匹配、`报价评分标准`/`技术响应评分表` 及「分数/打分细则」评分簿误判、单表已加权明细评分尺度失真、`综合评分表` 双倍计分、`Sheet3` 污染技术维度、非合并单元格权重延续行断裂、`proj.target_lot` 重规划优先级倒挂、以及已完成项目重规划后旧报告态残留问题，并补齐 Headless Microsoft Edge CDP 实测闭环。
+- **核心修复内容**：
+  1. **`\x01Ole10Native` 魔数与 SFX 偏移校验加固（`backend/parsers/excel_parser.py`）**：
+     - 升级 `_is_valid_zip_bytes` 校验 `min(info.header_offset) == 0` 拒绝伪造前缀/SFX 漂移，新增 `_trim_zip_by_eocd` 按 EOCD 记录精准裁剪尾部元数据；
+     - 收紧 `_unwrap_ole10_native` 扩展名校验（仅对 `_KNOWN_NON_SPREADSHEET_EXTS` 放行原始载荷，不再将 `附件1.报价表` 等含点中文名误判为已知非 Excel 扩展名），并对 ZIP/OLE2 截断载荷与前置伪 `PK\x03\x04` 迭代扫描定位真实工作簿。
+  2. **模板比对评分表排除与副本防误配加固（`backend/parsers/template_comparator.py`）**：
+     - 调整 `_is_pure_scoring_rubric_sheet` 优先级，使 `报价评分标准` / `技术响应评分表` 等显式评分表名优先豁免（不被 `TEMPLATE_FORCE_HINTS` 反向误标为缺失报价模板），同步扩展 `分数` / `最高分` / `占比` / `打分` 等表头词表；
+     - 在 `_score_candidate_match` 中增加非泛化工作表名直配加权，并在 `compare_embedded_excel_formats` 新增 `_is_duplicate_of_matched_sibling` 守卫，防止投标同时提供同一张表的内嵌 Excel 与正文表格副本时误顶替遗漏的同表头兄弟 Sheet。
+  3. **评分提取与兜底数学四项修复（`backend/agents/scoring_engine.py`）**：
+     - 统一 `SCORING_VALUE_COL_HINTS` / `SCORING_CRIT_COL_HINTS` 并按工作表粒度隔离同节内的非评分模板，确保通用章节（如 `附件二`）下含「分数/打分细则」的默认命名评分簿可被准确识别且不混入同节报价模板；
+     - `_extract_rows_from_table_grid` 在非汇总类别延续行上同步向下继承 `last_cat_weight`，解决非合并单元格加权表总分算错为 `120` 分的问题；`_build_plan_from_det_rows` 放宽部分合并权重节选下限至 `> 0`，并在含子项且已按直接分值标权的表中保留原始分值尺度（避免将 `35分/35%` 放大为 `58.33` 分与评分细则冲突）；
+     - `_build_plan_from_uploaded_workbook_fallback` 扩展识别 `综合评分表` / `概览` / `主表` 作为总评分表防止双倍计分，并对 `Sheet3` 等泛化命名子表采用多数维度归属与未填充维度隔离，杜绝污染已有完整子表的 `DIM-TECH`。
+  4. **重规划状态闭环、标段优先级与低分估算复检（`backend/agents/master_agent.py` / `backend/agents/worker_engine.py` / `frontend/src/components/MasterChatPane.tsx` / `frontend/src/App.tsx`）**：
+     - 修正 `generate_inspection_plan` 中 `proj.target_lot` 优先于过期 `response_ast.metadata["target_lot"]`，并为「重新规划」快捷口令补齐运行中任务冲突守卫；
+     - `execute_inspection_workflow(..., recheck_only=True)` 同步重评低于 `65%` 满分的 `estimated` 项（如初稿单薄的 POC 估算项）并统一初始进度标签；
+     - `MasterChatPane.tsx` 改按 `hasReportAfterPlan` 与 `hasNewerReplanPrompt` 精确判定按钮主次态（已完成项目重规划后的新 `plan_card` 准确显示主色「开始核查」，连续多条评分表提示仅最新一条高亮，发送中同步禁用），`App.tsx` 在触发规划时切回 `live` 视图并清理失效选中态。
+- **涉及主要文件**：
+  - 后端：`backend/parsers/excel_parser.py`、`backend/parsers/template_comparator.py`、`backend/agents/scoring_engine.py`、`backend/agents/master_agent.py`、`backend/agents/worker_engine.py`
+  - 前端：`frontend/src/components/MasterChatPane.tsx`、`frontend/src/App.tsx`
+  - 测试与文档：`tests/test_excel_and_scoring.py`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npm run build)` 与 `npx tsc --noEmit --noUnusedLocals --noUnusedParameters` 零错误通过，Python AST 全库未用导入审计为 0
+  - `.venv/bin/pytest -v` **28/28** 全量自动化测试通过（新增 2 组高强度对抗回归测试，覆盖上述全部 10 项修复）
+  - Headless Microsoft Edge CDP 实测本地临时隔离实例（`1440×900` 与 `900×700` × 浅色/深色 4 组视口零横向溢出、0 JS 报错、内联「重新规划」按钮尺寸与主色态正确，实测点击触发携带锁定 `C标段` 的 `/plan`、右栏自动切至 `实况`、旧提示降级次级且新 `plan_card` 显示主色「开始核查」）
+
+---
+
 ### Milestone 8.2 — `v0.8.0` 独立复审缺陷修复与交互闭环加固（2026-12-14）
 - **阶段目标**：修复独立代码审查中定位的 5 类边界缺陷与交互断点，涵盖多 Sheet 模板一对一防重复认领、WPS/旧版 Packager `\x01Ole10Native` 偏移容错与中文文件名保留、无特征命名内嵌评分 Excel/三表独立评分簿/单表加权评分兜底、Master Agent 自然语言重规划与 AST 缓存同步、评分表变更内联「重新规划」按钮、复检重评部分失分项及静态代码清理。
 - **核心修复内容**：
