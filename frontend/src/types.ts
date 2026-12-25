@@ -96,10 +96,14 @@ export interface ChecklistItem {
   requires_vision: boolean;
   search_keywords: string[];
   enabled: boolean;
+  is_mandatory?: boolean;
   run_status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed';
   compliance_status: 'unchecked' | 'passed' | 'partial' | 'missing';
   matched_sections: MatchedSectionRef[];
   evidence_excerpt: string;
+  verbatim_quotes?: string[];
+  quote_verified?: boolean | null;
+  verification_note?: string;
   media_ids: string[];
   vision_verified: boolean;
   vision_note: string;

@@ -15,10 +15,13 @@ from __future__ import annotations
 import ast
 import csv
 import io
+import math
 import re
 import struct
+import unicodedata
 import zipfile
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +185,54 @@ def _detect_header_row_idx(rows: list[list[str]]) -> int:
 
 
 SUMMARY_ROW_PREFIXES = ("合计", "总计", "小计", "总报价", "项目报价", "大写", "小写", "税后", "含税")
+NOTE_ROW_RE = re.compile(r"^(?:注|备注|说明|填报说明|填表说明|特别说明|温馨提示)\s*\d*\s*[:：.．、]")
+SECTION_HEADING_RE = re.compile(
+    r"^(?:[一二三四五六七八九十]+[、.．]|[(（][一二三四五六七八九十]+[)）]|第[一二三四五六七八九十]+(?:部分|部|类))"
+)
+
+
+_ROW_SEQ_RE = re.compile(r"^[\d一二三四五六七八九十.\-/、()（）]+$")
+
+
+def classify_summary_row(non_empty_cells: list[str]) -> tuple[bool, bool]:
+    """Return `(is_summary_row, has_filled_value)` for a row's non-empty trimmed cells.
+
+    Recognizes summary/total labels in either column 0 ('合计') or column 1 following a sequence
+    marker ('2 | 合计'). Used identically by both `excel_parser` and `template_comparator`.
+    """
+    if not non_empty_cells:
+        return False, False
+    if any(non_empty_cells[0].startswith(pref) for pref in SUMMARY_ROW_PREFIXES):
+        return True, len(non_empty_cells) >= 2
+    if (
+        len(non_empty_cells) >= 2
+        and _ROW_SEQ_RE.fullmatch(non_empty_cells[0])
+        and any(non_empty_cells[1].startswith(pref) for pref in SUMMARY_ROW_PREFIXES)
+    ):
+        return True, len(non_empty_cells) >= 3
+    return False, False
+
+
+def is_note_or_banner_row(row: list[str]) -> bool:
+    """True for non-data rows that must never be reported as unfilled cells.
+
+    Covers footnote rows ('注：报价含税' / '填报说明：...'), horizontally merged banner rows expanded
+    across (almost) the whole row, and a lone section-heading cell ('一、硬件部分'). A plain item name
+    with blank value cells is a genuinely unfilled data row and is NOT treated as a banner.
+    """
+    non_empty = [c.strip() for c in row if c.strip()]
+    if not non_empty:
+        return False
+    if NOTE_ROW_RE.match(unicodedata.normalize("NFKC", non_empty[0])):
+        return True
+    if len(row) >= 3 and len(set(non_empty)) == 1:
+        label = non_empty[0]
+        if re.fullmatch(r"[\d.,%¥￥+-]+", label):
+            return False
+        if len(non_empty) >= len(row) - 1:
+            return True
+        return len(non_empty) == 1 and bool(SECTION_HEADING_RE.match(label))
+    return False
 
 
 def detect_effective_headers(rows: list[list[str]]) -> tuple[int, list[str]]:
@@ -258,10 +309,10 @@ def _build_sheet_model(
             non_empty_in_row = [c.strip() for c in r if c.strip()]
             if not non_empty_in_row:
                 continue
-            if (
-                any(non_empty_in_row[0].startswith(pref) for pref in SUMMARY_ROW_PREFIXES)
-                and len(non_empty_in_row) >= 2
-            ):
+            if is_note_or_banner_row(r):
+                continue
+            is_summary, summary_has_val = classify_summary_row(non_empty_in_row)
+            if is_summary and summary_has_val:
                 continue
             row_ctx = " | ".join(c for c in r[:2] if c.strip())[:60]
             for c_idx, val in enumerate(r):
@@ -315,7 +366,7 @@ def _build_sheet_model(
 
 _CELL_REF_RE = re.compile(r"\$?([A-Za-z]{1,3})\$?(\d{1,5})")
 _FUNC_RANGE_RE = re.compile(
-    r"\b(SUM|AVERAGE|AVG|MIN|MAX)\s*\(\s*([^()]+?)\s*\)",
+    r"\b(SUM|AVERAGE|AVG|MIN|MAX|ROUND)\s*\(\s*([^()]+?)\s*\)",
     re.IGNORECASE,
 )
 
@@ -444,17 +495,33 @@ def _resolve_uncached_formulas(
                 if not m:
                     break
                 fn = m.group(1).upper()
-                vals = _expand_arg_values(m.group(2), visiting)
-                if not vals:
-                    agg = 0.0
-                elif fn == "SUM":
-                    agg = sum(vals)
-                elif fn in ("AVERAGE", "AVG"):
-                    agg = sum(vals) / len(vals)
-                elif fn == "MIN":
-                    agg = min(vals)
+                if fn == "ROUND":
+                    r_parts = [p.strip() for p in m.group(2).split(",")]
+                    if len(r_parts) != 2:
+                        return None
+                    r_val = _eval_formula(r_parts[0], visiting)
+                    r_dig = _eval_formula(r_parts[1], visiting)
+                    if r_val is None or r_dig is None or not (math.isfinite(r_val) and math.isfinite(r_dig)):
+                        return None
+                    digits = max(-12, min(12, int(round(r_dig))))
+                    # Excel ROUND uses round-half-away-from-zero (not Python's banker's rounding)
+                    try:
+                        q = Decimal(f"1e{-digits}")
+                        agg = float(Decimal(str(r_val)).quantize(q, rounding=ROUND_HALF_UP))
+                    except (InvalidOperation, ValueError, OverflowError):
+                        return None
                 else:
-                    agg = max(vals)
+                    vals = _expand_arg_values(m.group(2), visiting)
+                    if not vals:
+                        agg = 0.0
+                    elif fn == "SUM":
+                        agg = sum(vals)
+                    elif fn in ("AVERAGE", "AVG"):
+                        agg = sum(vals) / len(vals)
+                    elif fn == "MIN":
+                        agg = min(vals)
+                    else:
+                        agg = max(vals)
                 work = work[: m.start()] + repr(agg) + work[m.end() :]
 
             # Replace percentage literals like 50% -> (50/100.0)
@@ -492,7 +559,8 @@ def _parse_xlsx_bytes(raw_bytes: bytes) -> list[EmbeddedSpreadsheetSheet]:
     sheets: list[EmbeddedSpreadsheetSheet] = []
     try:
         for ws in wb.worksheets:
-            if ws.sheet_state == "veryHidden":
+            # Hidden sheets are typically data-validation lookup lists, not fill-in templates or rubrics
+            if ws.sheet_state in ("hidden", "veryHidden"):
                 continue
             max_r = min(ws.max_row or 0, 400)
             max_c = min(ws.max_column or 0, 40)
@@ -553,7 +621,15 @@ def _parse_csv_bytes(raw_bytes: bytes, sheet_name: str = "Sheet1") -> list[Embed
     if not text:
         return []
 
-    reader = csv.reader(io.StringIO(text))
+    # WPS / some exporters write tab- or semicolon-delimited ".csv"; sniff before falling back to comma
+    delimiter = ","
+    sample = "\n".join(text.splitlines()[:20])
+    try:
+        delimiter = csv.Sniffer().sniff(sample, delimiters=",\t;").delimiter
+    except csv.Error:
+        if sample.count("\t") > sample.count(",") and "\t" in sample:
+            delimiter = "\t"
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
     rows: list[list[str]] = []
     for row in reader:
         rows.append([_clean_cell_text(c) for c in row])
@@ -971,9 +1047,12 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
         if rec_id == 0x0000 and rec_len == 0:
             break
 
-    # Pass 1 (Workbook Globals): collect BOUNDSHEET + SST
+    # Pass 1 (Workbook Globals): collect BOUNDSHEET + SST + FORMAT + XF (for percentage formats)
     sheet_defs: list[tuple[int, str]] = []
     sst: list[str] = []
+    # Built-in BIFF8 percent format IDs are 9 ("0%") and 10 ("0.00%")
+    fmt_strings: dict[int, str] = {9: "0%", 10: "0.00%"}
+    xf_num_fmts: list[int] = []
 
     idx = 0
     while idx < len(records):
@@ -982,10 +1061,18 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
             break
         if rec_id == 0x0085 and len(payload) >= 8:  # BOUNDSHEET
             sheet_off = struct.unpack_from("<I", payload, 0)[0]
+            sheet_state = payload[4] & 0x03  # 0=visible, 1=hidden, 2=veryHidden
             sheet_type = payload[5]
-            if sheet_type == 0:  # Worksheet
+            if sheet_state == 0 and sheet_type == 0:  # Visible Worksheet
                 name, _, _ = _read_biff8_unicode_str([payload], 0, 6, char_count_bytes=1)
                 sheet_defs.append((sheet_off, name or f"Sheet{len(sheet_defs) + 1}"))
+        elif rec_id == 0x041E and len(payload) >= 5:  # FORMAT
+            fmt_id = struct.unpack_from("<H", payload, 0)[0]
+            fmt_str, _, _ = _read_biff8_unicode_str([payload], 0, 2, char_count_bytes=2)
+            fmt_strings[fmt_id] = fmt_str
+        elif rec_id == 0x00E0 and len(payload) >= 4:  # XF
+            fmt_id = struct.unpack_from("<H", payload, 2)[0]
+            xf_num_fmts.append(fmt_id)
         elif rec_id == 0x00FC and len(payload) >= 8:  # SST
             unique_cnt = struct.unpack_from("<I", payload, 4)[0]
             chunks = [payload[8:]]
@@ -999,6 +1086,11 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
                 sst.append(s_val)
             idx = j - 1
         idx += 1
+
+    def _xf_format(xf_idx: int) -> str:
+        if 0 <= xf_idx < len(xf_num_fmts):
+            return fmt_strings.get(xf_num_fmts[xf_idx], "")
+        return ""
 
     # Map offset -> record index for each sheet
     off_to_rec_idx = {off: i for i, (off, _, _) in enumerate(records)}
@@ -1030,13 +1122,13 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
                 max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
                 last_formula_coord = None
             elif rec_id == 0x0203 and len(payload) >= 14:  # NUMBER
-                r, c, _xf, num = struct.unpack_from("<HHHd", payload, 0)
-                cells[(r, c)] = _clean_cell_text(num)
+                r, c, xf_idx, num = struct.unpack_from("<HHHd", payload, 0)
+                cells[(r, c)] = _clean_cell_text(num, _xf_format(xf_idx))
                 max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
                 last_formula_coord = None
             elif rec_id == 0x027E and len(payload) >= 10:  # RK
-                r, c, _xf, rk = struct.unpack_from("<HHHI", payload, 0)
-                cells[(r, c)] = _clean_cell_text(_decode_rk(rk))
+                r, c, xf_idx, rk = struct.unpack_from("<HHHI", payload, 0)
+                cells[(r, c)] = _clean_cell_text(_decode_rk(rk), _xf_format(xf_idx))
                 max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
                 last_formula_coord = None
             elif rec_id == 0x00BD and len(payload) >= 6:  # MULRK
@@ -1046,13 +1138,13 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
                 for c in range(c_first, c_last + 1):
                     if off_rk + 6 > len(payload) - 2:
                         break
-                    _xf, rk = struct.unpack_from("<HI", payload, off_rk)
+                    xf_idx, rk = struct.unpack_from("<HI", payload, off_rk)
                     off_rk += 6
-                    cells[(r, c)] = _clean_cell_text(_decode_rk(rk))
+                    cells[(r, c)] = _clean_cell_text(_decode_rk(rk), _xf_format(xf_idx))
                     max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
                 last_formula_coord = None
             elif rec_id == 0x0006 and len(payload) >= 20:  # FORMULA
-                r, c = struct.unpack_from("<HH", payload, 0)
+                r, c, xf_idx = struct.unpack_from("<HHH", payload, 0)
                 res_bytes = payload[6:14]
                 if res_bytes[6] == 0xFF and res_bytes[7] == 0xFF:
                     if res_bytes[0] == 0x00:
@@ -1064,7 +1156,7 @@ def _parse_xls_biff8(wb_stream: bytes) -> list[EmbeddedSpreadsheetSheet]:
                         last_formula_coord = None
                 else:
                     num = struct.unpack("<d", res_bytes)[0]
-                    cells[(r, c)] = _clean_cell_text(num)
+                    cells[(r, c)] = _clean_cell_text(num, _xf_format(xf_idx))
                     last_formula_coord = None
                 max_r, max_c = max(max_r, r + 1), max(max_c, c + 1)
             elif rec_id == 0x0207 and last_formula_coord is not None:  # STRING (cached formula text)

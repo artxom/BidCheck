@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+import re
+from pydantic import BaseModel, Field, field_validator
 
 from backend.parsers.models import DeterministicFinding, TemplateFormatComparison
 
@@ -110,10 +111,14 @@ class ChecklistItem(BaseModel):
     enabled: bool = True
 
     # Execution & result fields
+    is_mandatory: bool = False
     run_status: Literal["pending", "running", "completed", "skipped", "failed"] = "pending"
     compliance_status: Literal["unchecked", "passed", "partial", "missing"] = "unchecked"
     matched_sections: list[MatchedSectionRef] = Field(default_factory=list)
     evidence_excerpt: str = ""
+    verbatim_quotes: list[str] = Field(default_factory=list)
+    quote_verified: bool | None = None
+    verification_note: str = ""
     media_ids: list[str] = Field(default_factory=list)
     vision_verified: bool = False
     vision_note: str = ""
@@ -341,3 +346,379 @@ class ProjectDetail(BaseModel):
     checklist: list[ChecklistItem] = Field(default_factory=list)
     report: InspectionReport | None = None
     messages: list[ChatMessage] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Consistent severity / verdict / category normalizers & LLM output schemas
+# ---------------------------------------------------------------------------
+
+_META_SYMBOL_DEF_RE = re.compile(
+    r"(?:标注|带|加注|标有|带有|注有|凡标|凡带|标)\s*[“\"'‘]?\s*[★▲]\s*[”\"'’]?\s*(?:号|的|条款|技术|指标|项|要求)"
+    r"|[★▲]\s*(?:号|项|条款|指标)?\s*(?:为|表示|代表|指|属于)\s*(?:实质性|重要|强制|关键|必须|不可偏离|废标)"
+)
+
+_COMPLIANCE_STATUS_ALIASES: dict[str, Literal["passed", "partial", "missing"]] = {
+    "passed": "passed",
+    "pass": "passed",
+    "compliant": "passed",
+    "met": "passed",
+    "satisfied": "passed",
+    "ok": "passed",
+    "yes": "passed",
+    "已响应": "passed",
+    "通过": "passed",
+    "满足": "passed",
+    "完全满足": "passed",
+    "符合": "passed",
+    "合格": "passed",
+    "partial": "partial",
+    "partially_compliant": "partial",
+    "partially_met": "partial",
+    "incomplete": "partial",
+    "doubt": "partial",
+    "uncertain": "partial",
+    "warning": "partial",
+    "needs_fix": "partial",
+    "待补充": "partial",
+    "部分响应": "partial",
+    "部分满足": "partial",
+    "存疑": "partial",
+    "待核实": "partial",
+    "不完整": "partial",
+    "missing": "missing",
+    "fail": "missing",
+    "failed": "missing",
+    "non_compliant": "missing",
+    "noncompliant": "missing",
+    "unmet": "missing",
+    "absent": "missing",
+    "no": "missing",
+    "未响应": "missing",
+    "缺失": "missing",
+    "未提供": "missing",
+    "不满足": "missing",
+    "不符合": "missing",
+    "负偏离": "missing",
+}
+
+_RISK_LEVEL_ALIASES: dict[str, Literal["fatal", "score_loss", "minor"]] = {
+    "fatal": "fatal",
+    "critical": "fatal",
+    "high": "fatal",
+    "blocker": "fatal",
+    "mandatory": "fatal",
+    "disqualify": "fatal",
+    "废标": "fatal",
+    "废标红线": "fatal",
+    "红线": "fatal",
+    "实质性": "fatal",
+    "无效标": "fatal",
+    "score_loss": "score_loss",
+    "score": "score_loss",
+    "medium": "score_loss",
+    "major": "score_loss",
+    "important": "score_loss",
+    "扣分": "score_loss",
+    "扣分风险": "score_loss",
+    "评分": "score_loss",
+    "重要": "score_loss",
+    "minor": "minor",
+    "low": "minor",
+    "info": "minor",
+    "trivial": "minor",
+    "轻微": "minor",
+    "形式": "minor",
+    "形式瑕疵": "minor",
+}
+
+_CATEGORY_ALIASES: dict[str, CategoryType] = {
+    "qualification": "qualification",
+    "资格审查": "qualification",
+    "资格与符合性审查": "qualification",
+    "符合性审查": "qualification",
+    "资格条件": "qualification",
+    "commercial_scoring": "commercial_scoring",
+    "商务资信": "commercial_scoring",
+    "商务评分": "commercial_scoring",
+    "商务与资信评分项": "commercial_scoring",
+    "technical_scoring": "technical_scoring",
+    "技术方案": "technical_scoring",
+    "技术评分": "technical_scoring",
+    "技术与服务评分项": "technical_scoring",
+    "procurement_req": "procurement_req",
+    "采购需求": "procurement_req",
+    "功能需求": "procurement_req",
+    "非功能需求": "procurement_req",
+    "技术需求": "procurement_req",
+    "format_redline": "format_redline",
+    "形式红线": "format_redline",
+    "格式红线": "format_redline",
+    "响应文件格式": "format_redline",
+}
+
+_VERDICT_ALIASES: dict[str, Literal["ready", "needs_fix", "high_risk"]] = {
+    "ready": "ready",
+    "pass": "ready",
+    "passed": "ready",
+    "ok": "ready",
+    "可封标": "ready",
+    "具备封标条件": "ready",
+    "needs_fix": "needs_fix",
+    "need_fix": "needs_fix",
+    "warning": "needs_fix",
+    "medium_risk": "needs_fix",
+    "partial": "needs_fix",
+    "待整改": "needs_fix",
+    "整改后可封标": "needs_fix",
+    "high_risk": "high_risk",
+    "high": "high_risk",
+    "fatal": "high_risk",
+    "reject": "high_risk",
+    "fail": "high_risk",
+    "不可封标": "high_risk",
+    "高风险": "high_risk",
+    "废标风险": "high_risk",
+}
+
+_VISION_DOWNGRADE_ALIASES: dict[str, Literal["keep", "partial", "missing"]] = {
+    "keep": "keep",
+    "pass": "keep",
+    "passed": "keep",
+    "ok": "keep",
+    "保持": "keep",
+    "不变": "keep",
+    "partial": "partial",
+    "downgrade": "partial",
+    "待补充": "partial",
+    "存疑": "partial",
+    "missing": "missing",
+    "fail": "missing",
+    "未响应": "missing",
+    "缺失": "missing",
+}
+
+
+def has_mandatory_clause_marker(text: str) -> tuple[bool, bool]:
+    """Return (has_star, has_triangle) ignoring boilerplate legend sentences explaining the symbols."""
+    if not text or ("★" not in text and "▲" not in text):
+        return False, False
+    cleaned = _META_SYMBOL_DEF_RE.sub("", text)
+    # Also strip quoted single-symbol mentions like “★” / "★" / '▲'
+    cleaned = re.sub(r"[“\"'‘]\s*[★▲]\s*[”\"'’]", "", cleaned)
+    has_star = "★" in cleaned
+    has_tri = "▲" in cleaned
+    return has_star, has_tri
+
+
+def normalize_compliance_status(raw: Any) -> tuple[Literal["passed", "partial", "missing"], bool]:
+    """Normalize LLM compliance_status value. Returns (normalized_status, was_recognized)."""
+    key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    if key in _COMPLIANCE_STATUS_ALIASES:
+        return _COMPLIANCE_STATUS_ALIASES[key], True
+    # Substring fallback for verbose labels (check negations & partial BEFORE positives!)
+    raw_s = str(raw or "").strip().lower()
+    for token, target in (
+        ("未响应", "missing"),
+        ("无响应", "missing"),
+        ("未满足", "missing"),
+        ("不满足", "missing"),
+        ("不符合", "missing"),
+        ("不通过", "missing"),
+        ("未通过", "missing"),
+        ("未提供", "missing"),
+        ("缺失", "missing"),
+        ("负偏离", "missing"),
+        ("not passed", "missing"),
+        ("not_passed", "missing"),
+        ("non-compliant", "missing"),
+        ("non_compliant", "missing"),
+        ("noncompliant", "missing"),
+        ("unmet", "missing"),
+        ("fail", "missing"),
+        ("missing", "missing"),
+        ("待补充", "partial"),
+        ("部分", "partial"),
+        ("存疑", "partial"),
+        ("partial", "partial"),
+        ("incomplete", "partial"),
+        ("已响应", "passed"),
+        ("满足", "passed"),
+        ("符合", "passed"),
+        ("passed", "passed"),
+    ):
+        if token in raw_s:
+            return target, True  # type: ignore[return-value]
+    return "partial", False
+
+
+def normalize_risk_level(raw: Any, context_text: str = "") -> Literal["fatal", "score_loss", "minor"]:
+    """Normalize risk_level and enforce fatal elevation for ★ substantive clauses."""
+    has_star, _ = has_mandatory_clause_marker(context_text)
+    if has_star:
+        return "fatal"
+    key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    if key in _RISK_LEVEL_ALIASES:
+        return _RISK_LEVEL_ALIASES[key]
+    raw_s = str(raw or "").strip().lower()
+    if any(k in raw_s for k in ("fatal", "废标", "红线", "实质性")):
+        return "fatal"
+    if any(k in raw_s for k in ("minor", "瑕疵", "轻微", "low")):
+        return "minor"
+    return "score_loss"
+
+
+def normalize_category(raw: Any) -> CategoryType:
+    """Normalize checklist category accepting English keys or Chinese display labels."""
+    key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    if key in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[key]
+    raw_s = str(raw or "").strip()
+    if raw_s in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[raw_s]
+    if "资格" in raw_s or "符合性" in raw_s:
+        return "qualification"
+    if "商务" in raw_s or "资信" in raw_s:
+        return "commercial_scoring"
+    if "技术" in raw_s and ("评分" in raw_s or "方案" in raw_s):
+        return "technical_scoring"
+    if "格式" in raw_s or "红线" in raw_s or "模板" in raw_s:
+        return "format_redline"
+    return "procurement_req"
+
+
+def normalize_verdict(raw: Any) -> tuple[Literal["ready", "needs_fix", "high_risk"], bool]:
+    """Normalize overall_verdict value. Returns (normalized_verdict, was_recognized)."""
+    key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    if key in _VERDICT_ALIASES:
+        return _VERDICT_ALIASES[key], True
+    raw_s = str(raw or "").strip().lower()
+    if any(
+        k in raw_s
+        for k in ("high_risk", "高风险", "不可封标", "暂不可", "不具备", "废标", "not ready", "not_ready")
+    ):
+        return "high_risk", True
+    if any(k in raw_s for k in ("needs_fix", "待整改", "整改后", "待补充")):
+        return "needs_fix", True
+    if any(k in raw_s for k in ("ready", "可封标", "具备封标")):
+        return "ready", True
+    return "needs_fix", False
+
+
+def normalize_vision_downgrade(raw: Any, vision_match: Any = True) -> Literal["keep", "partial", "missing"]:
+    """Normalize vision worker downgrade_to and enforce downgrade when vision_match is explicitly False."""
+    key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    res: Literal["keep", "partial", "missing"] = _VISION_DOWNGRADE_ALIASES.get(key, "keep")
+    if res == "keep" and vision_match is False:
+        return "partial"
+    return res
+
+
+def _coerce_str_list(val: Any, limit: int = 12) -> list[str]:
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if not isinstance(val, list):
+        return []
+    out: list[str] = []
+    for x in val:
+        s = str(x or "").strip()
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+class TextWorkerResponsePayload(BaseModel):
+    """Validated and normalized output from the text checking worker."""
+
+    compliance_status: Literal["passed", "partial", "missing"] = "partial"
+    status_recognized: bool = True
+    matched_section_ids: list[str] = Field(default_factory=list)
+    verbatim_quotes: list[str] = Field(default_factory=list)
+    evidence_excerpt: str = ""
+    conclusion: str = ""
+    remediation: str = ""
+
+    @classmethod
+    def from_raw(cls, data: dict[str, Any]) -> "TextWorkerResponsePayload":
+        if not isinstance(data, dict):
+            raise ValueError("Worker payload must be a JSON object")
+        raw_status = data.get("compliance_status")
+        norm_status, recognized = normalize_compliance_status(raw_status)
+        quotes = _coerce_str_list(data.get("verbatim_quotes"), limit=6)
+        sec_ids = _coerce_str_list(data.get("matched_section_ids"), limit=10)
+        excerpt = str(data.get("evidence_excerpt") or "").strip()
+        conclusion = str(data.get("conclusion") or "").strip()
+        remediation = str(data.get("remediation") or "").strip()
+        # Reject completely vacuous payloads (e.g. `{}` or `{"foo": "bar"}`)
+        if not recognized and not conclusion and not excerpt and not quotes:
+            raise ValueError("Worker JSON 缺少 compliance_status / conclusion 等核心字段")
+        return cls(
+            compliance_status=norm_status,
+            status_recognized=recognized,
+            matched_section_ids=sec_ids,
+            verbatim_quotes=quotes,
+            evidence_excerpt=excerpt,
+            conclusion=conclusion,
+            remediation=remediation,
+        )
+
+
+class VisionWorkerResponsePayload(BaseModel):
+    """Validated and normalized output from the vision verification worker."""
+
+    vision_match: bool = True
+    downgrade_to: Literal["keep", "partial", "missing"] = "keep"
+    vision_note: str = ""
+
+    @classmethod
+    def from_raw(cls, data: dict[str, Any]) -> "VisionWorkerResponsePayload":
+        if not isinstance(data, dict):
+            raise ValueError("Vision payload must be a JSON object")
+        raw_match = data.get("vision_match", True)
+        if isinstance(raw_match, str):
+            vision_match = raw_match.strip().lower() not in ("false", "0", "no", "否", "不符")
+        else:
+            vision_match = bool(raw_match)
+        downgrade = normalize_vision_downgrade(data.get("downgrade_to", "keep"), vision_match=vision_match)
+        note = str(data.get("vision_note") or "").strip()
+        return cls(vision_match=vision_match, downgrade_to=downgrade, vision_note=note)
+
+
+class ReportAssemblerResponsePayload(BaseModel):
+    """Validated and normalized output from the report assembler agent."""
+
+    overall_verdict: Literal["ready", "needs_fix", "high_risk"] = "needs_fix"
+    verdict_recognized: bool = True
+    verdict_label: str = ""
+    readiness_score: int | None = None
+    executive_summary: str = ""
+    key_risks: list[str] = Field(default_factory=list)
+    priority_actions: list[str] = Field(default_factory=list)
+
+    @field_validator("readiness_score", mode="before")
+    @classmethod
+    def _clamp_score(cls, v: Any) -> int | None:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            return max(0, min(100, int(round(float(v)))))
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def from_raw(cls, data: dict[str, Any]) -> "ReportAssemblerResponsePayload":
+        if not isinstance(data, dict):
+            raise ValueError("Report payload must be a JSON object")
+        verdict, recognized = normalize_verdict(data.get("overall_verdict"))
+        return cls(
+            overall_verdict=verdict,
+            verdict_recognized=recognized,
+            verdict_label=str(data.get("verdict_label") or "").strip(),
+            readiness_score=data.get("readiness_score"),
+            executive_summary=str(data.get("executive_summary") or "").strip(),
+            key_risks=_coerce_str_list(data.get("key_risks"), limit=12),
+            priority_actions=_coerce_str_list(data.get("priority_actions"), limit=12),
+        )
+

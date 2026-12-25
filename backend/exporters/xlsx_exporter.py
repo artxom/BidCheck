@@ -9,6 +9,12 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from backend.config import REPORTS_DIR, ensure_data_dirs
+from backend.exporters._scoring_view import (
+    criterion_awarded_display,
+    criterion_status_label,
+    current_scoring_summary,
+    format_dimension_weight,
+)
 from backend.parsers.indexer import parse_and_cache_document
 from backend.schemas import (
     CATEGORY_LABELS,
@@ -153,8 +159,8 @@ def build_xlsx_checklist(proj: ProjectDetail) -> Path:
     # Sheet 3: Simulated Scoring Table (Overall + Technical Criteria)
     if proj.scoring_plan and proj.scoring_plan.criteria:
         ws3 = wb.create_sheet(title="模拟评分表")
-        if proj.report and proj.report.scoring_summary:
-            ss = proj.report.scoring_summary
+        ss = current_scoring_summary(proj)
+        if ss is not None:
             ws3.append([
                 "最终综合评分",
                 f"{ss.final_score:g} / {ss.final_max_score:g} ({ss.grade_label})",
@@ -174,11 +180,7 @@ def build_xlsx_checklist(proj: ProjectDetail) -> Path:
                 c.font = hdr_font
                 c.alignment = Alignment(horizontal="center", vertical="center")
             for ds in ss.dimension_summaries:
-                wt_lbl = (
-                    f"{int(round(ds.weight * 100))}%"
-                    if (ss.scoring_mode == "weighted" and ds.weight < 0.999)
-                    else "直计"
-                )
+                wt_lbl = format_dimension_weight(ss.scoring_mode, ds.weight)
                 ws3.append([
                     ds.name,
                     ds.raw_scored,
@@ -207,9 +209,9 @@ def build_xlsx_checklist(proj: ProjectDetail) -> Path:
                 "技术评分表" if sc.table_type == "technical" else "总评分表",
                 sc.category,
                 sc.title,
-                sc.awarded_score if sc.awarded_score is not None else "待评",
+                criterion_awarded_display(sc),
                 sc.max_score,
-                sc.score_tier or sc.score_status,
+                criterion_status_label(sc),
                 f"{sc.rationale}" + (f"\n[提分建议] {sc.improvement_tip}" if sc.improvement_tip else ""),
             ])
         for idx, w in enumerate([11, 13, 16, 26, 10, 10, 14, 48], start=1):

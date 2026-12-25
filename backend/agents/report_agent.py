@@ -2,19 +2,134 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
+import re
+import unicodedata
+
 from backend.agents.scoring_engine import aggregate_scoring_summary
 from backend.db import append_message, get_project, now_iso, update_project_fields
 from backend.llm.gateway import EVENT_BUS, LLM_GATEWAY
 from backend.llm.prompts import REPORT_ASSEMBLER_SYSTEM_PROMPT
-from backend.parsers.models import DocumentAST
+from backend.parsers.models import DeterministicFinding, DocumentAST
 from backend.schemas import (
     CATEGORY_LABELS,
     RISK_LABELS,
     STATUS_LABELS,
     CategoryStat,
+    ChecklistItem,
     InspectionReport,
+    ReportAssemblerResponsePayload,
     ScoringSummary,
 )
+
+_FINDING_NORM_RE = re.compile(r"[^\u4e00-\u9fa5a-z0-9]+")
+
+
+def _finding_tokens(text: str) -> tuple[str, set[str]]:
+    norm = _FINDING_NORM_RE.sub("", unicodedata.normalize("NFKC", text or "").lower())
+    toks: set[str] = set()
+    for asc in re.findall(r"[a-z0-9]{2,}", norm):
+        toks.add(asc)
+    cn = re.sub(r"[^\u4e00-\u9fa5]", "", norm)
+    for i in range(len(cn) - 1):
+        toks.add(cn[i : i + 2])
+    return norm, toks
+
+
+def deduplicate_findings(entries: list[str], limit: int = 8) -> list[str]:
+    """Deduplicate overlapping risk/action strings across workers and deterministic scanners.
+
+    Merges exact duplicates, substring containments, and near-identical CJK bigram entries,
+    retaining the more informative phrasing.
+    """
+    kept: list[str] = []
+    kept_meta: list[tuple[str, set[str]]] = []
+
+    for raw in entries:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        norm, toks = _finding_tokens(text)
+        if not norm:
+            continue
+
+        dup_idx: int | None = None
+        for idx, (k_norm, k_toks) in enumerate(kept_meta):
+            if norm == k_norm:
+                dup_idx = idx
+                break
+            if len(norm) >= 8 and len(k_norm) >= 8 and (norm in k_norm or k_norm in norm):
+                dup_idx = idx
+                break
+            if toks and k_toks:
+                inter = len(toks & k_toks)
+                union = len(toks | k_toks)
+                min_len = min(len(toks), len(k_toks))
+                jaccard = inter / union if union else 0.0
+                containment = inter / min_len if min_len else 0.0
+                seq_ratio = SequenceMatcher(None, norm, k_norm).ratio()
+                if jaccard >= 0.62 or (min_len >= 8 and containment >= 0.78) or (min_len >= 8 and seq_ratio >= 0.74):
+                    dup_idx = idx
+                    break
+
+        if dup_idx is None:
+            kept.append(text)
+            kept_meta.append((norm, toks))
+        elif len(text) > len(kept[dup_idx]):
+            kept[dup_idx] = text
+            kept_meta[dup_idx] = (norm, toks)
+
+    return kept[:limit]
+
+
+def _build_prioritized_fallback_risks_and_actions(
+    enabled_items: list[ChecklistItem],
+    det_findings: list[DeterministicFinding],
+    response_ast: DocumentAST,
+) -> tuple[list[str], list[str]]:
+    """Build severity-ordered, deduplicated fallback key_risks and priority_actions."""
+    risk_order = {"fatal": 0, "score_loss": 1, "minor": 2}
+    status_order = {"missing": 0, "unchecked": 1, "partial": 2, "passed": 3}
+
+    problem_items = [
+        it
+        for it in enabled_items
+        if it.compliance_status in ("missing", "partial")
+        or it.run_status == "failed"
+        or it.quote_verified is False
+    ]
+    problem_items.sort(
+        key=lambda it: (
+            risk_order.get(it.risk_level, 2),
+            0 if it.is_mandatory else 1,
+            status_order.get(it.compliance_status, 2),
+            it.order_index,
+        )
+    )
+
+    raw_risks: list[str] = []
+    raw_actions: list[str] = []
+    for it in problem_items:
+        loc = f"（{it.matched_sections[0].page_label}）" if it.matched_sections else ""
+        st_lbl = "执行失败" if it.run_status == "failed" else STATUS_LABELS.get(it.compliance_status, it.compliance_status)
+        raw_risks.append(f"{it.title}{loc}（{st_lbl}）：{it.conclusion or it.verification_note or '需人工核查'}")
+        if it.remediation:
+            raw_actions.append(f"{it.title}：{it.remediation}")
+
+    tpl_status_cn = {"inconsistent": "不一致", "missing": "缺失"}
+    for tc in response_ast.template_comparisons:
+        if tc.status != "consistent":
+            st_zh = tpl_status_cn.get(tc.status, tc.status)
+            raw_risks.append(f"招标模板《{tc.tender_filename}/{tc.tender_sheet_name}》格式{st_zh}：{tc.summary}")
+            raw_actions.append(f"按招标模板《{tc.tender_filename}/{tc.tender_sheet_name}》补齐或对齐表头列结构。")
+
+    for d in det_findings:
+        if d.severity == "fatal":
+            loc = f"{d.page_hint} {d.breadcrumb}".strip()
+            raw_risks.append(f"{d.title}（{loc}）：{d.detail}")
+            raw_actions.append(f"整改 {loc} 的「{d.title}」红线问题。")
+
+    return deduplicate_findings(raw_risks, limit=8), deduplicate_findings(raw_actions, limit=8)
 
 
 async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> InspectionReport | None:
@@ -42,10 +157,16 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
     ) + sum(1 for d in response_ast.deterministic_findings if d.severity == "fatal")
 
     score_issues = sum(
-        1 for it in enabled_items if it.risk_level == "score_loss" and it.compliance_status in ("partial", "missing")
+        1
+        for it in enabled_items
+        if it.risk_level == "score_loss"
+        and (it.compliance_status in ("partial", "missing") or it.run_status == "failed")
     )
     minor_issues = sum(
-        1 for it in enabled_items if it.risk_level == "minor" and it.compliance_status in ("partial", "missing")
+        1
+        for it in enabled_items
+        if it.risk_level == "minor"
+        and (it.compliance_status in ("partial", "missing") or it.run_status == "failed")
     ) + sum(1 for d in response_ast.deterministic_findings if d.severity == "warning")
 
     cat_stats: list[CategoryStat] = []
@@ -59,7 +180,12 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
                 label=cat_label,
                 total=len(c_items),
                 passed=sum(1 for it in c_items if it.compliance_status == "passed"),
-                partial=sum(1 for it in c_items if it.compliance_status == "partial"),
+                partial=sum(
+                    1
+                    for it in c_items
+                    if it.compliance_status == "partial"
+                    or (it.compliance_status == "unchecked" and it.run_status == "failed")
+                ),
                 missing=sum(1 for it in c_items if it.compliance_status == "missing"),
             )
         )
@@ -83,8 +209,16 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
     item_lines: list[str] = []
     for it in enabled_items:
         loc_str = " / ".join(f"{m.breadcrumb}({m.page_label})" for m in it.matched_sections[:2]) or "未定位"
+        tags: list[str] = []
+        if it.is_mandatory:
+            tags.append("★/▲强制条款")
+        if it.run_status == "failed":
+            tags.append("执行失败")
+        if it.quote_verified is False:
+            tags.append("引用未核实")
+        tag_str = f" [{'·'.join(tags)}]" if tags else ""
         item_lines.append(
-            f"- [{it.item_id}] ({CATEGORY_LABELS.get(it.category)} | {RISK_LABELS.get(it.risk_level)}) "
+            f"- [{it.item_id}] ({CATEGORY_LABELS.get(it.category)} | {RISK_LABELS.get(it.risk_level)}){tag_str} "
             f"{it.title} => 【{STATUS_LABELS.get(it.compliance_status, it.compliance_status)}】 "
             f"| 位置: {loc_str} | 结论: {it.conclusion} | 建议: {it.remediation}"
         )
@@ -130,11 +264,18 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         + scoring_block
     )
 
+    template_mismatches = sum(1 for tc in response_ast.template_comparisons if tc.status != "consistent")
+    unverified_cnt = sum(1 for it in enabled_items if it.quote_verified is False)
+
     # Fallback defaults in case report_assembler API errors at the very end
     default_verdict = (
         "high_risk"
         if fatal_issues > 0
-        else ("needs_fix" if (partial + missing + unresolved) > 0 else "ready")
+        else (
+            "needs_fix"
+            if (partial + missing + unresolved + score_issues + minor_issues + template_mismatches) > 0
+            else "ready"
+        )
     )
     default_label = (
         "存在废标红线缺项，严禁直接封标"
@@ -142,6 +283,10 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         else ("存在待补充项，整改后可封标" if default_verdict == "needs_fix" else "全部要求已响应，具备封标条件")
     )
     base_score = int(round((passed / max(1, total)) * 100)) - (fatal_issues * 12) - (partial * 3)
+    if default_verdict == "high_risk":
+        base_score = min(75, base_score)
+    elif default_verdict == "needs_fix":
+        base_score = min(92, base_score)
     default_score = max(0, min(100, base_score))
 
     verdict = default_verdict
@@ -149,16 +294,12 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
     readiness_score = default_score
     exec_summary = (
         f"本次共核查 {total} 项要求：通过 {passed} 项，待补充 {partial} 项，未响应 {missing} 项"
+        f"{f'，引用未核实 {unverified_cnt} 项' if unverified_cnt else ''}"
         f"{f'，形式预警 {len(response_ast.deterministic_findings)} 处' if response_ast.deterministic_findings else ''}。"
     )
-    key_risks: list[str] = [
-        f"{it.title}（{STATUS_LABELS.get(it.compliance_status)}）：{it.conclusion}"
-        for it in enabled_items
-        if it.compliance_status in ("missing", "partial") or it.run_status == "failed"
-    ][:6]
-    priority_actions: list[str] = [
-        it.remediation for it in enabled_items if it.remediation and it.compliance_status in ("missing", "partial")
-    ][:6]
+    key_risks, priority_actions = _build_prioritized_fallback_risks_and_actions(
+        enabled_items, response_ast.deterministic_findings, response_ast
+    )
 
     if LLM_GATEWAY.has_configured_key("report_assembler"):
         try:
@@ -167,26 +308,42 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
                 role="report_assembler",
                 system_prompt=REPORT_ASSEMBLER_SYSTEM_PROMPT,
                 user_prompt=assembler_input,
-                temperature=0.1,
+                temperature=0.0,
                 max_tokens=6144,
             )
-            v_raw = str(rep_json.get("overall_verdict", default_verdict)).lower().strip()
-            if v_raw in ("ready", "needs_fix", "high_risk"):
-                if fatal_issues > 0 and v_raw == "ready":
+            rep_payload = ReportAssemblerResponsePayload.from_raw(rep_json)
+            verdict_overridden = False
+            if rep_payload.verdict_recognized:
+                v_raw = rep_payload.overall_verdict
+                if fatal_issues > 0 and v_raw != "high_risk":
                     verdict = "high_risk"
-                elif unresolved > 0 and v_raw == "ready":
+                    verdict_overridden = True
+                elif (unresolved > 0 or minor_issues > 0 or template_mismatches > 0) and v_raw == "ready":
                     verdict = "needs_fix"
+                    verdict_overridden = True
                 else:
                     verdict = v_raw
-            verdict_label = str(rep_json.get("verdict_label") or default_label).strip()
-            if isinstance(rep_json.get("readiness_score"), (int, float)):
-                readiness_score = max(0, min(100, int(rep_json["readiness_score"])))
-            if rep_json.get("executive_summary"):
-                exec_summary = str(rep_json["executive_summary"]).strip()
-            if isinstance(rep_json.get("key_risks"), list) and rep_json["key_risks"]:
-                key_risks = [str(x).strip() for x in rep_json["key_risks"] if str(x).strip()][:8]
-            if isinstance(rep_json.get("priority_actions"), list) and rep_json["priority_actions"]:
-                priority_actions = [str(x).strip() for x in rep_json["priority_actions"] if str(x).strip()][:8]
+            else:
+                verdict_overridden = True
+
+            if not verdict_overridden and rep_payload.verdict_label:
+                verdict_label = rep_payload.verdict_label
+            else:
+                verdict_label = default_label
+
+            if rep_payload.readiness_score is not None:
+                readiness_score = rep_payload.readiness_score
+            if verdict == "high_risk":
+                readiness_score = min(75, readiness_score)
+            elif verdict == "needs_fix":
+                readiness_score = min(92, readiness_score)
+
+            if rep_payload.executive_summary:
+                exec_summary = rep_payload.executive_summary
+            if rep_payload.key_risks:
+                key_risks = deduplicate_findings(rep_payload.key_risks, limit=8)
+            if rep_payload.priority_actions:
+                priority_actions = deduplicate_findings(rep_payload.priority_actions, limit=8)
         except Exception:
             pass
 

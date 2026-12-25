@@ -12,6 +12,12 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
 from backend.config import REPORTS_DIR, ensure_data_dirs
+from backend.exporters._scoring_view import (
+    criterion_awarded_display,
+    criterion_status_label,
+    current_scoring_summary,
+    format_dimension_weight,
+)
 from backend.schemas import (
     CATEGORY_LABELS,
     RISK_LABELS,
@@ -52,9 +58,10 @@ def build_docx_report(proj: ProjectDetail) -> Path:
 
     meta_p = doc.add_paragraph()
     meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    live_ss = current_scoring_summary(proj)
     score_meta = (
-        f"    |    模拟最终评分：{rep.scoring_summary.final_score:g}/{rep.scoring_summary.final_max_score:g}（{rep.scoring_summary.grade_label}）"
-        if rep.scoring_summary
+        f"    |    模拟最终评分：{live_ss.final_score:g}/{live_ss.final_max_score:g}（{live_ss.grade_label}）"
+        if live_ss
         else ""
     )
     r_meta = meta_p.add_run(
@@ -63,8 +70,8 @@ def build_docx_report(proj: ProjectDetail) -> Path:
     _set_cn_font(r_meta, size_pt=9.5, color=RGBColor(0x6E, 0x6E, 0x73))
 
     # Prominent Scoring Overview Section
-    if rep.scoring_summary:
-        ss = rep.scoring_summary
+    if live_ss:
+        ss = live_ss
         hs = doc.add_paragraph()
         _set_cn_font(hs.add_run("【模拟评分总览】"), size_pt=13.5, bold=True, color=RGBColor(0x00, 0x7A, 0xFF))
         sp_score = doc.add_paragraph()
@@ -79,6 +86,11 @@ def build_docx_report(proj: ProjectDetail) -> Path:
             sp_score.add_run(
                 f"    来源：{ss.source_label}"
                 + (f"  |  技术标得分：{ss.technical_score:g}/{ss.technical_max_score:g}" if ss.technical_max_score > 0 else "")
+                + (
+                    f"  |  已实评：{ss.evaluated_score:g}/{ss.evaluated_max_score:g}"
+                    if 0 < ss.evaluated_max_score < ss.final_max_score
+                    else ""
+                )
             ),
             size_pt=9.5,
             color=RGBColor(0x6E, 0x6E, 0x73),
@@ -95,11 +107,7 @@ def build_docx_report(proj: ProjectDetail) -> Path:
                 _set_cn_font(dim_tbl.rows[0].cells[idx].paragraphs[0].add_run(text), size_pt=9.5, bold=True)
             for ds in ss.dimension_summaries:
                 rc = dim_tbl.add_row().cells
-                wt_lbl = (
-                    f"{int(round(ds.weight * 100))}%"
-                    if (ss.scoring_mode == "weighted" and ds.weight < 0.999)
-                    else "直计"
-                )
+                wt_lbl = format_dimension_weight(ss.scoring_mode, ds.weight)
                 vals = [
                     ds.name,
                     f"{ds.raw_scored:g} / {ds.raw_max_score:g}",
@@ -123,15 +131,16 @@ def build_docx_report(proj: ProjectDetail) -> Path:
                     continue
                 rc = sc_tbl.add_row().cells
                 tbl_lbl = "技术评分表" if sc.table_type == "technical" else "总评分表"
+                awarded_disp = criterion_awarded_display(sc)
                 score_str = (
-                    f"{sc.awarded_score:g} / {sc.max_score:g}"
-                    if sc.awarded_score is not None
-                    else f"待评 / {sc.max_score:g}"
+                    f"{awarded_disp:g} / {sc.max_score:g}"
+                    if isinstance(awarded_disp, float)
+                    else f"{awarded_disp} / {sc.max_score:g}"
                 )
                 _set_cn_font(rc[0].paragraphs[0].add_run(f"{tbl_lbl}\n{sc.category}"), size_pt=8.5)
                 _set_cn_font(rc[1].paragraphs[0].add_run(sc.title), size_pt=8.5, bold=True)
                 _set_cn_font(rc[2].paragraphs[0].add_run(score_str), size_pt=8.5, bold=True)
-                _set_cn_font(rc[3].paragraphs[0].add_run(sc.score_tier or sc.score_status), size_pt=8.5)
+                _set_cn_font(rc[3].paragraphs[0].add_run(criterion_status_label(sc)), size_pt=8.5)
                 detail_txt = sc.rationale
                 if sc.improvement_tip:
                     detail_txt += f"\n[提分建议] {sc.improvement_tip}"

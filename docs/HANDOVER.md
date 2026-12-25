@@ -60,22 +60,20 @@
 | `launcher.py` | 单窗口独立桌面启动器：Windows 无控制台流重定向、SSL `certifi` 兜底、`runtime.json` 单实例复用与 Win32 置顶聚焦、隔离 `--user-data-dir` Edge/Chrome `--app=` 单一主应用窗（彻底移除独立 tkinter 后台窗口）结合 `/api/lifecycle/stream` SSE 存活监听实现关窗自动退出、CI `--self-test` |
 | `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health` 含 `configured` 状态）、单窗口桌面客户端存活 SSE（`/api/lifecycle/stream` & `/api/lifecycle/closing`）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
 | `backend/config.py` | `resolve_runtime_paths` 源码/PyInstaller `_MEIPASS`/安装版 `.installed` 多模式路径解析、8 家主流模型供应商预设、参考单价目录（`MODEL_PRICING_RULES`）、视觉能力推断（`infer_vision_capability`）与四角色定义 |
-| `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`SetupStatus`、`ChecklistItem`、`ScoringDocSummary`、`OverallScoringDimension`、`ScoringCriterionItem`、`ScoringPlan`、`ScoringSummary`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`） |
+| `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`SetupStatus`、`ChecklistItem`（含强制条款标记与原文引用核实字段）、`ScoringDocSummary`、`OverallScoringDimension`、`ScoringCriterionItem`、`ScoringPlan`、`ScoringSummary`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`）与防否定倒挂的枚举归一化 / LLM 载荷校验器 |
 | `backend/db.py` | SQLite WAL 连接池锁管理、强制配置就绪校验、自动增量列迁移（`scoring_doc_json` / `scoring_plan_json`）、项目 CRUD、检查项与评分项原子断点持久化、会话历史与 `token_ledger` 聚合统计 |
-| `backend/parsers/excel_parser.py` | 统一电子表格与内嵌 OLE2 工作簿解析器：支持 `.xlsx`/`.xlsm`（`openpyxl` 合并单元格展开与 `%` 百分比保留）、零依赖纯 Python OLE2 CFB 容器解包（`Package` / `\x01Ole10Native` / BIFF8 `.xls`）及 `.csv` 自动编码识别与智能表头行检测 |
-| `backend/parsers/template_comparator.py` | 招标内嵌 Excel 模板格式一致性确定性比对引擎：自动将招标附件模板与投标正文表格及内嵌 Excel 对齐，核查列数、缺列、多余列、列顺序、表头差异、固定行项、空白单元格与占位符，并自动跳过纯评分表与合计行正常留空 |
-| `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/`<a:blip>` 图片引用及 `word/embeddings/*`（`<w:object>` / `<o:OLEObject>`）内嵌 Excel 附件锚定，章节树状态机保护，结合目录 `PAGEREF` 锚定页码并懒转码压缩 JPEG |
-| `backend/parsers/pdf_parser.py` | 基于 PyMuPDF (`fitz`) 的 PDF 书签大纲/字号启发式分章、文本表格提取、PDF 嵌入式 Excel 附件提取与内嵌图按需转码 |
-| `backend/parsers/indexer.py` | 封面/标段元数据提取、7 类零 Token 确定性红线扫描器（含 `template_format_mismatch`）、合同过滤瘦身与全书紧凑骨架目录、混合检索器（同步索引内嵌 Excel）、AST v3 版本化缓存 |
-| `backend/llm/gateway.py` | `LLMGateway`（四角色路由、`/models` 能力与清单拉取、`reasoning_effort="low"` 与 HTTP 400 自动降级、`finish_reason="length"` 防盲目重试、实时单次遥测广播）与 `ProjectEventBus` |
-| `backend/llm/prompts.py` | 针对中国大陆招投标定制的多角色 System Prompts（规划、文本核查、视觉验图、双层评分体系规划、分工模拟评标、报告总装、会话控制） |
-| `backend/agents/scoring_engine.py` | 三级评分表获取与多 Agent 分工评分引擎（独立上传 Excel → 招标文件按标段提取 → 行业惯例加权构思）、双文档联合检索评分（同步检索招标要求与投标响应）、边界钳制、视觉验图与确定性加权汇总（`aggregate_scoring_summary`） |
-| `backend/agents/master_agent.py` | 0-Token 上传预检确认（含内嵌 Excel 模板比对与评分表状态）、双文档规划拆解、双层评分表构建、基于真实检索章节字数与角色单价的 `_estimate_plan_metrics` 预估、任务锁与 `/cancel` 取消控制 |
-| `backend/agents/worker_engine.py` | 异步并发逐项核查与并发分工评分（含 `asyncio.CancelledError` 安全回退）、确定性致命占位符与模板格式不一致硬锁、按需多模态验图 |
-| `backend/agents/report_agent.py` | 全局响应统计、模板比对汇总、加权模拟评分总装、就绪度评分与封标风险结论汇编（含无 API 异常时的确定性兜底报告） |
-| `backend/exporters/html_exporter.py` | 真同源 React + Tailwind v4 单文件交互式静态 HTML 报告导出器：内联编译产物与 `#bidguard-report-snapshot` JSON（含评分汇总、模板比对与内嵌 Excel）、`source_key` 去重并发 WebP 转码缓存、路径脱敏（含 `scoring_doc`）与防脚本注入转义 |
-| `backend/exporters/docx_exporter.py` | 使用 `python-docx` 生成正式排版 Word 核查报告（含醒目模拟评分总览、技术/总评分明细及招标 Excel 模板比对） |
-| `backend/exporters/xlsx_exporter.py` | 使用 `openpyxl` 生成多 Sheet Excel 整改销项表（条款整改、形式预警、模拟评分表、模板格式比对） |
+| `backend/parsers/excel_parser.py` | 统一电子表格与内嵌 OLE2 工作簿解析器：支持 `.xlsx`/`.xlsm`（`openpyxl` 合并单元格展开、隐藏表过滤、`ROUND_HALF_UP` 无缓存公式安全求值与 `%` 百分比保留）、零依赖纯 Python OLE2 CFB 容器解包（`Package` / `\x01Ole10Native` / BIFF8 `.xls` 含隐藏表过滤与百分比格式识别）、`.csv` 自动编码与分隔符嗅探、以及共享批注/横幅/编号汇总行识别 |
+| `backend/parsers/template_comparator.py` | 招标内嵌 Excel 模板格式一致性确定性比对引擎：自动将招标附件模板与投标正文表格及内嵌 Excel 对齐，执行 NFKC 与 `*`/`★`/`▲` 表头归一化、严格括号计量单位一致性校验（如 `元` vs `万元` 致命拦截且不误伤 `人民币`/`含平台费`），核查列数、缺列、多余列、列顺序、表头差异、固定行项、空白单元格与占位符，并自动跳过纯评分表、批注/横幅行、编号汇总行与填写引导行 |
+| `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/文本框（DrawingML/VML）/`<a:blip>` 与 VML 图片引用及 `word/embeddings/*`（`<w:object>` / `<o:OLEObject>`）内嵌 Excel 附件锚定；支持 `word/numbering.xml` 自动编号还原、跳过修订删除与 `mc:Fallback` 重复、解包 `w:sdt`/`w:customXml`、保留带图 TOC 样式段与嵌套表行边界、以及结合目录 `PAGEREF`/书签验证与版面页码校准器生成 `paragraph_pages` 与精准 `page_hint` |
+| `backend/parsers/pdf_parser.py` | 基于 PyMuPDF (`fitz`) `dict` 版面布局解析：自动识别剥离多页重复页眉页脚、基于正文字号中位数与加粗/编号启发式分章、按同页 Y 坐标交错挂载书签/段落/表格/图片并消除表格内文重复、表行对齐与空单元格预警、PDF 嵌入式 Excel 附件提取与精准 `paragraph_pages` |
+| `backend/parsers/indexer.py` | 封面/标段元数据提取、全节无截断 BM25F 检索器（NFKC/ISO 常见拼错归一/`★`/`▲`/标段复合词分词、防否定短语误加分、精准段落级证据锚定 `find_best_passages`）、边界感知多格式标段隔离（保留共享标段）、`★`/`▲` 强制条款确定性提取与无损摘要兜底、7 类零 Token 确定性红线扫描器（含去重、非机构词豁免与精确页码提示）、AST v4 版本化缓存 |
+| `backend/llm/gateway.py` | `LLMGateway`（四角色路由、`/models` 能力与清单拉取、确定性默认 `temperature=0.0`、`reasoning_effort="low"` 与 HTTP 400 自动降级、防截断 JSON 抢救 `repair_truncated_json` 与孤立 `</think>` 清理、401/403/404 快速失败、429 `Retry-After` 退避、单轮 JSON 修复重试、CJK 感知独立 Token 兜底估算）与 `ProjectEventBus`（含增量复检准确 ETA 基准 `base_completed`） |
+| `backend/llm/prompts.py` | 针对中国大陆招投标定制的多角色防幻觉 System Prompts（要求逐字复制 `verbatim_quotes`、严格数值门槛核验、`★`/`▲` 强制条款提取、视觉验图防编造、双层评分体系规划、分工模拟评标、跨项去重报告总装与会话控制） |
+| `backend/agents/scoring_engine.py` | 三级评分表获取与多 Agent 分工评分引擎（独立上传 Excel → 招标文件按标段去重提取 → 行业惯例加权构思）、双文档联合检索评分（防否定词串标、多实体资质/承诺证明召回补齐含表格与内嵌 Excel、轮询跨节视觉采图）、单条 `[0, max_score]` 边界钳制与确定性加权汇总（`aggregate_scoring_summary`） |
+| `backend/agents/master_agent.py` | 0-Token 上传预检确认（含内嵌 Excel 模板比对与评分表状态）、双文档规划拆解、`★`/`▲` 强制条款确定性覆盖补齐与清单去重、双层评分表构建、基于真实检索章节字数与角色单价的 `_estimate_plan_metrics` 预估、任务锁与 `/cancel` 取消控制 |
+| `backend/agents/worker_engine.py` | 异步并发逐项核查与并发分工评分（单条超时与评分异常隔离、原子 `update_scoring_criterion` 落盘、`asyncio.CancelledError` 安全回退）、事后原文引用核实（`verify_worker_quotes` 自动降级未核实 `passed` 并跨节重定位）、单轮 Schema 修复重试、单调视觉降级与扩展致命红线硬锁 |
+| `backend/agents/report_agent.py` | 全局响应统计（含失败项一致计入）、跨 Worker 发现去重、模板比对汇总、加权模拟评分总装、单调封标结论与就绪度硬门禁（致命风险强制拦截并封顶就绪分，含本地化中文兜底风险报告） |
+| `backend/exporters/` | 共享实时评分视图（`_scoring_view.py` 始终基于 `scoring_plan` 实时重算评分汇总并本地化枚举状态），驱动真同源 React+Tailwind v4 交互式静态 HTML（`html_exporter.py`，脱敏 `source_key` 与路径）、正式 Word（`docx_exporter.py`）与多 Sheet Excel（`xlsx_exporter.py`）三端一致导出 |
 | `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf` / `PIL` WebP / VC++ 运行库 DLL，剔除 `tkinter`）、`packaging/bidguard.iss`（Inno Setup 单文件中文安装程序）与一键构建带版本号的 `BidGuard-v<ver>-Setup-x64.exe` + `BidGuard-v<ver>-Windows-x64.zip` |
 | `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → Inno Setup 编译 → 自动发布带版本号的 `BidGuard-v<ver>-Setup-x64.exe` 与 `BidGuard-v<ver>-Windows-x64.zip` 至 GitHub Release |
 | `backend/routers/*.py` | `projects.py`（8MB 流式上传、样本挂载、章节/图片预览）、`chat_stream.py`（对话、运行、SSE）、`reports.py`（导出）、`settings.py`（配置与连通性测试） |
@@ -264,6 +262,35 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 8.5 — `v0.8.0` 全链路准确度与鲁棒性深度重构（解析/检索 + LLM 核查防幻觉 + 评分/模板/导出）（2026-12-25）
+- **阶段目标**：对 BidGuard 全核心流水线（DOCX/PDF 解析与证据检索、LLM 规划/核查/汇总防幻觉与韧性、评分引擎/内嵌 Excel 模板比对与多端导出一致性）进行系统性弱点诊断与精度升级，消除真实标书中的漏图、错页、跨标段误排、幻觉误放行、多标段评分表翻倍及导出数据漂移等关键问题。
+- **核心变更内容**：
+  1. **文档解析（DOCX/PDF）与 BM25F 证据检索精度升级（`backend/parsers/models.py` / `docx_parser.py` / `pdf_parser.py` / `indexer.py`）**：
+     - 升级 `CURRENT_AST_VERSION = 4`（向后兼容新增 `number_label`、`paragraph_pages`、`page_estimated`、`page_of_paragraph()` 与 `MandatoryClause`）；
+     - **DOCX 解析**：修复 TOC 样式段落无条件丢弃导致漏图与漏正文条款的问题（带图/OLE 对象永不跳过，TOC 区外仅匹配制表符或连续引导点+页码的目录行；在真实样本上找回 14 张扫描件、消除 3 处误报 `empty_section` 含 1 处误报致命红线，并找回被丢弃的 C 标需求条款）；新增 `_NumberingResolver` 还原 `word/numbering.xml` 自动编号；跳过修订删除与 `mc:Fallback` 重复，解包 `w:sdt`/`w:customXml`，提取 DrawingML/VML 文本框与 VML 图片；保留嵌套表行边界并修复多列 `gridSpan` 下的 `vMerge` 与非重复 Markdown 渲染；实现过期书签校验、按文档序单调目录匹配与版面页码校准器（真实招标 6 章页码精确度 `3/6 → 6/6`，响应样本留出 69 条目录锚点的页码估计 MAE `4.1 → 0.5` 页，`≤2` 页准确率 `72% → 98%`）；
+     - **PDF 解析**：升级至 `page.get_text("dict")` 版面解析，自动剥离多页重复页眉页脚、按字号/加粗/编号启发式分章、按同页 Y 坐标交错挂载书签/段落/表格/图片并消除表格内文重复；
+     - **BM25F 检索与红线扫描**：消除 `paragraphs[:60]`/`tables[:5]`/`markdown[:1200]` 截断盲区，升级全节 BM25F（支持 NFKC、ISO 常见拼错归一 `IS09001→ISO9001`、标段复合词与 `★`/`▲` 分词、中文否定短语防误加分、段落级精准锚定 `find_best_passages`；300 抽样已知条款 R@1 在招标长节深处 `51% → 71%`、响应文档全量 `77% → 91%`）；统一边界感知多格式标段隔离（防止 `Java包`/`第11标段` 误碰 `A包`/`1标段`）；新增 `extract_mandatory_clauses` 与无损招标摘要兜底；细化页眉页脚错买方校验（豁免项目名与常见非机构 `*中心`/`*局`/`本公司` 词组，消除误报致命红线）。
+  2. **LLM 核查流水线防幻觉、韧性与一致性加固（`backend/schemas.py` / `backend/llm/gateway.py` / `prompts.py` / `backend/agents/master_agent.py` / `worker_engine.py` / `report_agent.py` / `frontend/src/types.ts`）**：
+     - **网关与遥测**：强化 `extract_json_payload`（清理孤立 `</think>`、末尾有效代码块优先、尾随逗号容错）；新增 `repair_truncated_json` 在 `finish_reason="length"` 时抢救完整数组项（仍对空响应/不可用片段快速失败）；新增 401/403/404 `NonRetryableLLMError`、429 `Retry-After` 退避、单轮 JSON 修复重试、确定性默认 `temperature=0.0`、CJK 感知独立输入/输出 Token 兜底估算，以及 `ProjectEventBus` `base_completed` 修正增量复检 ETA；
+     - **事后引用核实与强制条款保底**：Prompt 强制要求逐字摘录 `verbatim_quotes`；`worker_engine` 新增 `verify_worker_quotes` 对逐字引文与精确数值/标准号做原文回溯核验（豁免 `P12`/`tbl_0001` 等引用元数据与纯扫描件章节，支持跨节重定位并补检重定位节致命红线），对未核实的 `passed` 自动降级为 `partial` 并标注 `【原文引用未核实】`；`master_agent` 新增确定性 `★`/`▲` 强制条款扫描与 `_ensure_mandatory_clause_coverage`（跳过含 `★`/`▲` 的表头行与图例说明句，确保无漏检且 `★` 强制升格为 `fatal`）及清单去重；
+     - **归一化与汇总门禁**：修复 `normalize_compliance_status` / `normalize_verdict` 中英文否定与部分词序漏洞（如 `not passed`/`partially passed`/`暂不可封标`）；单条 Worker 超时与评分异常隔离改用原子 `update_scoring_criterion` 防并发写覆盖；`report_agent` 将失败项一致计入分类与严重度统计、跨 Worker 发现去重、强化单调封标结论门禁（`fatal_issues > 0` 覆盖 `needs_fix` 并封顶 `readiness_score <= 75`）并本地化中文模板风险文案。
+  3. **评分引擎、内嵌 Excel/模板比对与三端导出一致性升级（`backend/agents/scoring_engine.py` / `excel_parser.py` / `template_comparator.py` / `backend/exporters/_scoring_view.py` & `docx/xlsx/html_exporter.py`）**：
+     - **评分提取与证据召回**：多标段未锁定标段时自动对各标段重复评分表去重（真实四标段样本由 `40 行 / 400 分` 修正为 `10 行 / 100 分`）；支持全角数字/百分号、括号满分、`0-x` 区间（排除分档表）、空白评委打分列、跨页重复表头与小计行防重复计分；强化 `aggregate_scoring_summary` 单项 `[0, max_score]` 钳制与全跳过维度状态；升级招标防否定词检索（`非功能需求` 不再注入 `功能需求`）与响应多实体证明召回补齐（同时扫描表格与内嵌 Excel，真实样本 `SC-O01` 找回此前漏检的 `CMMI5 认定证书` 3.5/5 分、`SC-T07` 召回额外功能承诺与承诺函）及跨节轮询视觉采图；
+     - **Excel 与模板比对**：统一 `is_note_or_banner_row` 与 `classify_summary_row` 覆盖编号汇总行（如 `2 | 合计`）与填写引导行；`.xlsx` 与 BIFF8 `.xls` 均跳过隐藏表，支持 `ROUND_HALF_UP` 无缓存公式安全求值（防 `InvalidOperation`）、BIFF8 百分比格式与 CSV 分隔符嗅探；模板表头执行 NFKC + `*`/`★`/`▲` 归一化，并实现严格括号计量单位提取（`元` vs `万元`、`元/台` vs `元/套` 标为 `fatal`，`人民币`/`含平台费`/`分项汇总` 零误报）；
+     - **导出一致性**：新增共享 `_scoring_view.py` 实时重算 `ScoringSummary` 并本地化枚举状态，DOCX/XLSX/HTML 三端数值完全同步，支持小数权重格式化（`12.5%`）、DOCX 展示「已实评」小计、XLSX 无报告时亦可导出评分表、HTML 同步 `deterministic_findings` 并剥离内嵌 Excel `source_key`。
+- **涉及主要文件**：
+  - 解析与检索：`backend/parsers/models.py`、`backend/parsers/docx_parser.py`、`backend/parsers/pdf_parser.py`、`backend/parsers/indexer.py`
+  - 核查与网关：`backend/schemas.py`、`backend/llm/gateway.py`、`backend/llm/prompts.py`、`backend/agents/master_agent.py`、`backend/agents/worker_engine.py`、`backend/agents/report_agent.py`
+  - 评分、模板与导出：`backend/agents/scoring_engine.py`、`backend/parsers/excel_parser.py`、`backend/parsers/template_comparator.py`、`backend/exporters/_scoring_view.py`（新增）、`backend/exporters/docx_exporter.py`、`backend/exporters/xlsx_exporter.py`、`backend/exporters/html_exporter.py`
+  - 前端类型与文档：`frontend/src/types.ts`、`docs/HANDOVER.md`
+  - 自动化回归测试：`tests/test_parsing_accuracy.py`（新增）、`tests/test_checking_accuracy.py`（新增）、`tests/test_scoring_accuracy.py`（新增）
+- **验证记录**：
+  - `(cd frontend && npm run build)` 零报错通过
+  - `.venv/bin/pytest -v` **72/72** 全量自动化测试通过（原 29 项 + 新增 43 项离线合成回归测试）
+  - 涉密安全自检通过：零标书原件（`*.docx`/`*.pdf`/`*.xlsx`）、零 `data/` 缓存或密钥文件进入暂存区
+
+---
 
 ### Milestone 8.4 — `v0.8.0` 单一桌面应用窗口重构与带版本号安装包发布（2026-12-14）
 - **阶段目标**：消除安装版打开后同时出现“独立后台状态小窗 + 前台工作台窗”的双窗口体验，重构为打开即呈现单一桌面应用窗口且关窗自动退出本地服务；同时在 Windows 安装包、便携包文件名及安装向导中显式注明版本号，并发布 `v0.8.0` GitHub Release。

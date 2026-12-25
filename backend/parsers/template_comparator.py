@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
-from backend.parsers.excel_parser import detect_effective_headers
+from backend.parsers.excel_parser import (
+    NOTE_ROW_RE,
+    classify_summary_row,
+    detect_effective_headers,
+    is_note_or_banner_row,
+)
 from backend.parsers.models import (
     DeterministicFinding,
     DocumentAST,
@@ -29,13 +35,20 @@ GENERIC_SHEET_NAME_RE = re.compile(r"^(sheet\s*\d+|工作表\s*\d+|表\s*\d+)$",
 FATAL_TEMPLATE_HINTS = ("报价", "开标一览", "价格", "分项", "偏离", "满足情况")
 GENERIC_HEADERS = {"序号", "编号", "备注", "说明", "no", "id"}
 SUMMARY_ROW_PREFIXES = ("合计", "总计", "小计", "总报价", "项目报价", "大写", "小写", "税后", "含税")
+REQUIRED_MARK_RE = re.compile(r"[*★☆▲△※#＃]+")
 
 
 def _norm_header(text: str) -> str:
-    """Normalize header cell text for robust comparison across fullwidth/whitespace/line-break variants."""
-    s = (text or "").strip().lower()
-    s = s.replace("（", "(").replace("）", ")").replace("：", ":").replace("／", "/").replace("、", "")
+    """Normalize header cell text for robust comparison across fullwidth/whitespace/line-break variants.
+
+    NFKC folds full-width letters/digits/punctuation (（）：／％Ａ１ -> ()/:%A1); mandatory markers
+    such as '*' / '★' / '▲' and trailing colons are dropped so '*单价(元)：' matches '单价（元）'.
+    """
+    s = unicodedata.normalize("NFKC", text or "").strip().lower()
+    s = REQUIRED_MARK_RE.sub("", s)
+    s = s.replace("、", "").replace("【", "(").replace("】", ")").replace("[", "(").replace("]", ")")
     s = re.sub(r"[\s\u3000/\\|_\-]+", "", s)
+    s = s.rstrip(":")
     return s
 
 
@@ -43,6 +56,33 @@ def _norm_header_core(text: str) -> str:
     """Header core without parenthetical unit suffixes like (元) / (万元) for near-match detection."""
     s = _norm_header(text)
     return re.sub(r"\([^)]*\)", "", s)
+
+
+_UNIT_EXACT = frozenset({"万元", "元", "%", "人天", "人月", "天", "月", "年", "台", "套", "个", "项", "人", "次"})
+_UNIT_PREFIX_RE = re.compile(r"^(?:单位\s*[:：]\s*|人民币\s*|rmb\s*|含税\s*|不含税\s*|税前\s*|税后\s*)+", re.I)
+
+
+def _unit_of(text: str) -> str:
+    """Return an explicit measurement unit declared inside a header's parenthetical, e.g. '单价(万元)' -> '万元'.
+
+    Uses strict token matching after splitting clauses and stripping currency/tax qualifiers so ordinary
+    parenthetical notes like '单价(人民币)', '单价(含平台费)', '总价(分项汇总)', '报价(不含配套)' never
+    trigger false unit-mismatch errors.
+    """
+    norm = unicodedata.normalize("NFKC", text or "").strip().lower()
+    norm = norm.replace("【", "(").replace("】", ")").replace("[", "(").replace("]", ")")
+    for inner in re.findall(r"\(([^)]*)\)", norm):
+        for clause in re.split(r"[,，;；、\s]+", inner.strip()):
+            cand = _UNIT_PREFIX_RE.sub("", clause.strip()).strip(":：")
+            if not cand:
+                continue
+            if cand in _UNIT_EXACT:
+                return cand
+            if "/" in cand:
+                parts = [p.strip() for p in cand.split("/") if p.strip()]
+                if len(parts) == 2 and all(p in _UNIT_EXACT for p in parts):
+                    return f"{parts[0]}/{parts[1]}"
+    return ""
 
 
 def _logical_headers(raw_headers: list[str]) -> list[str]:
@@ -87,6 +127,9 @@ def _extract_fixed_row_labels(rows: list[list[str]], header_row_idx: int) -> lis
     labels: list[str] = []
     seen: set[str] = set()
     for r in rows[header_row_idx + 1 :]:
+        first_cell = next((c.strip() for c in r if c.strip()), "")
+        if NOTE_ROW_RE.match(unicodedata.normalize("NFKC", first_cell)):
+            continue
         # Pick the first descriptive text cell (skipping pure sequence numbers like 1, 2, 3)
         chosen = ""
         for cell in r[:3]:
@@ -293,6 +336,7 @@ def _compare_headers_and_structure(
     used_c_indices: set[int] = set()
     t_to_c: dict[int, int] = {}
     renamed_pairs: list[str] = []
+    unit_pairs: list[str] = []
 
     # Pass A: exact normalized match in sequential order
     for t_idx, tn in enumerate(t_norm_list):
@@ -317,7 +361,11 @@ def _compare_headers_and_structure(
         if matched_c is not None:
             used_c_indices.add(matched_c)
             t_to_c[t_idx] = matched_c
-            renamed_pairs.append(f"「{th}」→「{c_non_empty[matched_c]}」")
+            pair_txt = f"「{th}」→「{c_non_empty[matched_c]}」"
+            if _unit_of(th) and _unit_of(c_non_empty[matched_c]) and _unit_of(th) != _unit_of(c_non_empty[matched_c]):
+                unit_pairs.append(pair_txt)
+            else:
+                renamed_pairs.append(pair_txt)
         else:
             missing_cols.append(th)
 
@@ -338,6 +386,15 @@ def _compare_headers_and_structure(
                 diff_type="extra_columns",
                 severity="warning",
                 message=f"投标表格新增了模板外列：{'、'.join(f'「{c}」' for c in extra_cols)}。",
+            )
+        )
+    if unit_pairs:
+        # 元 vs 万元 (or 台 vs 套) silently changes the meaning of every value in the column
+        diffs.append(
+            TemplateFormatDiff(
+                diff_type="header_text_mismatch",
+                severity=sev_high,
+                message=f"计量单位与招标模板不一致：{'；'.join(unit_pairs)}。",
             )
         )
     if renamed_pairs:
@@ -370,9 +427,12 @@ def _compare_headers_and_structure(
             for lbl in t_row_labels
             if _norm_header(lbl) not in c_row_norm_set and _norm_header(lbl) not in c_all_text_norm
         ]
-        # Only warn if a meaningful portion of template rows are fixed rows (>= 1 missing, not just placeholder sample rows)
+        # Only warn if a meaningful portion of template rows are fixed rows (not sample/fill-prompt rows)
         filtered_missing = [
-            lbl for lbl in missing_rows if not any(w in lbl for w in ("示例", "样例", "填报说明", "备注"))
+            lbl
+            for lbl in missing_rows
+            if not any(w in lbl for w in ("示例", "样例", "填报说明", "备注", "请填写", "填写", "如：", "例如"))
+            and not PLACEHOLDER_RE.search(lbl)
         ]
         if filtered_missing:
             sample_missing = "、".join(f"「{x}」" for x in filtered_missing[:6])
@@ -399,15 +459,21 @@ def _compare_headers_and_structure(
 
     # Check empty required data cells in response rows (skipping summary/total rows whose mid columns are naturally blank)
     data_rows = cand.rows[cand.header_row_idx + 1 :]
+    hdr_norm_row = [_norm_header(h) for h in cand.headers]
     empty_data_cells = 0
     for r in data_rows:
         non_empty_cells = [c.strip() for c in r if c.strip()]
         if not non_empty_cells:
             continue
-        first_label = non_empty_cells[0]
-        if any(first_label.startswith(pref) for pref in SUMMARY_ROW_PREFIXES):
-            # Summary row (e.g. "合计") only needs at least one filled total value besides its label
-            if len(non_empty_cells) < 2 and len(r) >= 2:
+        if is_note_or_banner_row(r):
+            continue
+        # Repeated header row (table continued across pages)
+        if [_norm_header(c) for c in r] == hdr_norm_row:
+            continue
+        is_summary, summary_has_val = classify_summary_row(non_empty_cells)
+        if is_summary:
+            # Summary row (e.g. "合计" or "2 | 合计") only needs at least one filled value besides its label
+            if not summary_has_val and len(r) >= 2:
                 empty_data_cells += 1
             continue
         for c_idx, val in enumerate(r):

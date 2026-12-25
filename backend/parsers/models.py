@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
-CURRENT_AST_VERSION = 3
+CURRENT_AST_VERSION = 4
 
 
 class MediaRef(BaseModel):
@@ -111,6 +111,7 @@ class SectionNode(BaseModel):
     order_index: int = 0
     level: int = 1  # 0 = Cover / Frontmatter, 1..6 = H1..H6
     title: str
+    number_label: str = ""  # Resolved OOXML auto-numbering label (e.g. '六、', '7.2.4') if present
     breadcrumb: str
     parent_id: str | None = None
     page_start: int | None = None
@@ -120,6 +121,15 @@ class SectionNode(BaseModel):
     embedded_spreadsheets: list[str] = Field(default_factory=list)
     media_ids: list[str] = Field(default_factory=list)
     char_count: int = 0
+    # Per-paragraph page numbers aligned with ``paragraphs`` (empty for legacy caches)
+    paragraph_pages: list[int] = Field(default_factory=list)
+    # True when page_start was interpolated (no TOC/bookmark anchor and no rendered page breaks)
+    page_estimated: bool = False
+
+    def page_of_paragraph(self, idx: int) -> int | None:
+        if 0 <= idx < len(self.paragraph_pages):
+            return self.paragraph_pages[idx]
+        return self.page_start
 
     @property
     def page_label(self) -> str:
@@ -130,6 +140,16 @@ class SectionNode(BaseModel):
         if self.page_start:
             return f"P{self.page_start}"
         return "页码未锚定"
+
+
+class MandatoryClause(BaseModel):
+    clause_id: str
+    marker: str
+    severity: Literal["fatal", "important"] = "fatal"
+    section_id: str = ""
+    breadcrumb: str = ""
+    page_hint: str = ""
+    text: str
 
 
 class DeterministicFinding(BaseModel):

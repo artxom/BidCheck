@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from backend.llm.prompts import MASTER_CHAT_SYSTEM_PROMPT, MASTER_PLANNER_SYSTEM
 from backend.parsers.excel_parser import parse_excel_file
 from backend.parsers.indexer import (
     SectionRetriever,
+    build_lot_excluded_section_ids,
     build_response_outline_summary,
     build_tender_digest,
     parse_and_cache_document,
@@ -28,7 +30,305 @@ from backend.parsers.indexer import (
     save_ast_cache,
 )
 from backend.parsers.models import DocumentAST, EmbeddedSpreadsheet
-from backend.schemas import CATEGORY_LABELS, ChatMessage, ChecklistItem, ProjectDetail, ScoringPlan
+from backend.schemas import (
+    ChatMessage,
+    ChecklistItem,
+    ProjectDetail,
+    ScoringPlan,
+    has_mandatory_clause_marker,
+    normalize_category,
+    normalize_risk_level,
+)
+
+_RISK_SEVERITY_ORDER: dict[str, int] = {"minor": 0, "score_loss": 1, "fatal": 2}
+_CLAUSE_PREFIX_RE = re.compile(r"^\s*(?:第?[一二三四五六七八九十\d]+[条款项、.．)）]\s*|\(?\d+(?:\.\d+)*\)?[.、)）\s]*)")
+_VISION_HINT_RE = re.compile(
+    r"营业执照|扫描件|复印件|证书|认证|审计报告|财务报表|完税|社保|身份证|合同首页|签章页|软件著作权|ISO|CMMI",
+    re.IGNORECASE,
+)
+_SPEC_CODE_RE = re.compile(r"[a-z]{2,}\d+[a-z0-9\-]*", re.IGNORECASE)
+_TABLE_HEADER_HINTS = (
+    "序号", "编号", "标识", "级别", "重要性", "类别", "分类", "名称",
+    "指标", "要求", "需求", "说明", "描述", "分项", "单价", "合价",
+    "数量", "单位", "备注", "满足", "响应", "偏离", "评分", "分值",
+)
+_STOP_WORDS = {
+    "必须", "应当", "要求", "提供", "满足", "投标", "响应", "文件", "采购", "招标",
+    "供应商", "项目", "系统", "支持", "具备", "符合", "实质性", "条款", "重要", "功能",
+    "检查", "核查", "核验", "完整性", "情况", "说明", "相关", "内容",
+}
+
+
+def _norm_clause_tokens(text: str) -> set[str]:
+    """Produce normalized CJK bigrams + ASCII words for deduplication and coverage matching."""
+    cleaned = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]+", " ", (text or "").lower())
+    out: set[str] = set()
+    for part in cleaned.split():
+        if re.match(r"^[a-z0-9]+$", part):
+            if len(part) >= 2:
+                out.add(part)
+        else:
+            for asc in re.findall(r"[a-z0-9]{2,}", part):
+                out.add(asc)
+            cn = re.sub(r"[^\u4e00-\u9fa5]", "", part)
+            if len(cn) == 1:
+                continue
+            for i in range(len(cn) - 1):
+                bg = cn[i : i + 2]
+                if bg not in _STOP_WORDS:
+                    out.add(bg)
+    return out
+
+
+def _extract_keywords_from_clause(text: str, section_title: str = "") -> list[str]:
+    """Extract compact Chinese/English keywords for retrieving a mandatory clause in the response doc."""
+    clean = re.sub(r"[★▲•·*()（）【】\[\]《》“”\"'：:；;，,。.\d]+", " ", text)
+    kws: list[str] = []
+    # Preserve technical standards/codes like ISO27001, SM4, TPS, 7x24
+    for code in re.findall(r"[A-Za-z]{2,}\d*[A-Za-z0-9\-]*", text):
+        if len(code) >= 2 and code not in kws:
+            kws.append(code)
+    for phrase in re.findall(r"[\u4e00-\u9fa5]{2,8}", clean):
+        if phrase in _STOP_WORDS:
+            continue
+        if phrase not in kws:
+            kws.append(phrase)
+        if len(kws) >= 6:
+            break
+    if section_title:
+        st_clean = re.sub(r"^\s*[\d一二三四五六七八九十]+[、.．\s]*", "", section_title).strip()
+        if st_clean and st_clean not in kws:
+            kws.append(st_clean[:12])
+    return kws[:6]
+
+
+def _is_table_header_row(row: list[str]) -> bool:
+    """Detect whether a table row is a column header row (even if a header cell includes ★/▲ like '★/▲标识')."""
+    cells = [c.strip() for c in row if c and c.strip()]
+    if len(cells) < 2:
+        return False
+    if any(len(c) > 22 for c in cells):
+        return False
+    hits = sum(1 for c in cells if any(h in c for h in _TABLE_HEADER_HINTS))
+    return hits >= 2 or (cells[0] in ("序号", "编号", "项次", "项目") and hits >= 1)
+
+
+def extract_mandatory_clauses(
+    tender_ast: DocumentAST,
+    target_lot: str | None = None,
+    max_clauses: int = 30,
+) -> list[dict[str, Any]]:
+    """Deterministically extract ★ (substantive fatal) and ▲ (important) clauses from target-lot sections.
+
+    Filters out symbol legend/meta-definition sentences (e.g. '标注“★”的技术指标发生实质性偏离视为无效').
+    """
+    excluded = build_lot_excluded_section_ids(tender_ast, target_lot, skip_contract=True)
+    xls_by_id = {x.attachment_id: x for x in tender_ast.embedded_spreadsheets}
+    found: list[dict[str, Any]] = []
+    seen_norms: set[str] = set()
+
+    def _add_clause(marker: str, text: str, sec_title: str, breadcrumb: str, page_label: str) -> None:
+        raw = re.sub(r"\s+", " ", text).strip()
+        if len(raw) < 6:
+            return
+        norm_key = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", raw.lower())[:60]
+        if not norm_key or norm_key in seen_norms:
+            return
+        seen_norms.add(norm_key)
+
+        body_clean = re.sub(r"^\s*\d+\s*\|\s*", "", raw)
+        body_clean = re.sub(r"\s*\|\s*", " ", body_clean)
+        body_for_title = re.sub(r"[★▲]+", "", _CLAUSE_PREFIX_RE.sub("", body_clean)).strip(" ：:；;，,。")
+        title = f"{marker}{body_for_title[:24]}" if body_for_title else f"{marker}{sec_title[:24]}"
+        cat: str = "procurement_req"
+        bc_low = breadcrumb.lower()
+        if any(k in bc_low for k in ("资格", "符合性", "须知", "公告", "无效")):
+            cat = "qualification"
+        elif any(k in bc_low for k in ("商务", "资信")):
+            cat = "commercial_scoring"
+        elif any(k in bc_low for k in ("评分", "评标")) and "技术" in bc_low:
+            cat = "technical_scoring"
+        elif any(k in bc_low for k in ("格式", "文书", "第四章")):
+            cat = "format_redline"
+
+        found.append(
+            {
+                "marker": marker,
+                "risk_level": "fatal" if marker == "★" else "score_loss",
+                "category": cat,
+                "title": title[:60],
+                "requirement_text": raw[:400],
+                "tender_source": f"{breadcrumb[:42]} {page_label}".strip()[:60],
+                "requires_vision": bool(_VISION_HINT_RE.search(raw)),
+                "search_keywords": _extract_keywords_from_clause(raw, sec_title),
+            }
+        )
+
+    for sec in tender_ast.sections:
+        if sec.section_id in excluded:
+            continue
+        for para in sec.paragraphs:
+            has_star, has_tri = has_mandatory_clause_marker(para)
+            if has_star or has_tri:
+                _add_clause("★" if has_star else "▲", para, sec.title, sec.breadcrumb, sec.page_label)
+                if len(found) >= max_clauses:
+                    return found
+
+        for tbl in sec.tables:
+            start_row = 0
+            if len(tbl.rows) > 1:
+                r0_joined = " | ".join(c.strip() for c in tbl.rows[0] if c and c.strip())
+                if _is_table_header_row(tbl.rows[0]) or not any(has_mandatory_clause_marker(r0_joined)):
+                    start_row = 1
+            for row in tbl.rows[start_row:]:
+                joined = " | ".join(c.strip() for c in row if c and c.strip())
+                has_star, has_tri = has_mandatory_clause_marker(joined)
+                if has_star or has_tri:
+                    _add_clause("★" if has_star else "▲", joined, sec.title, sec.breadcrumb, sec.page_label)
+                    if len(found) >= max_clauses:
+                        return found
+
+        for xid in sec.embedded_spreadsheets:
+            xobj = xls_by_id.get(xid)
+            if not xobj:
+                continue
+            for sh in xobj.sheets:
+                for row in sh.rows[sh.header_row_idx + 1 :]:
+                    joined = " | ".join(c.strip() for c in row if c and c.strip())
+                    has_star, has_tri = has_mandatory_clause_marker(joined)
+                    if has_star or has_tri:
+                        _add_clause(
+                            "★" if has_star else "▲",
+                            joined,
+                            sh.sheet_name,
+                            f"{xobj.filename}/{sh.sheet_name}",
+                            sec.page_label,
+                        )
+                        if len(found) >= max_clauses:
+                            return found
+    return found
+
+
+def _deduplicate_checklist_items(items: list[ChecklistItem]) -> list[ChecklistItem]:
+    """Merge duplicate or near-duplicate checklist items emitted by the planner."""
+    merged: list[ChecklistItem] = []
+    merged_tokens: list[tuple[str, set[str]]] = []
+
+    for it in items:
+        norm_title = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", it.title.lower())
+        toks = _norm_clause_tokens(f"{it.title} {it.requirement_text}")
+        dup_idx: int | None = None
+
+        for idx, (existing_norm_title, existing_toks) in enumerate(merged_tokens):
+            if norm_title and existing_norm_title and norm_title == existing_norm_title:
+                dup_idx = idx
+                break
+            if toks and existing_toks:
+                inter = len(toks & existing_toks)
+                min_len = min(len(toks), len(existing_toks))
+                union_len = len(toks | existing_toks)
+                jaccard = inter / union_len if union_len else 0.0
+                containment = inter / min_len if min_len else 0.0
+                title_toks = _norm_clause_tokens(it.title)
+                ex_title_toks = _norm_clause_tokens(merged[idx].title)
+                title_overlap = (
+                    len(title_toks & ex_title_toks) / max(1, min(len(title_toks), len(ex_title_toks)))
+                    if title_toks and ex_title_toks
+                    else 0.0
+                )
+                if jaccard >= 0.72 or (containment >= 0.85 and title_overlap >= 0.65):
+                    dup_idx = idx
+                    break
+
+        if dup_idx is None:
+            merged.append(it)
+            merged_tokens.append((norm_title, toks))
+        else:
+            base = merged[dup_idx]
+            # Keep stricter risk level and combine metadata without losing anything
+            if _RISK_SEVERITY_ORDER.get(it.risk_level, 1) > _RISK_SEVERITY_ORDER.get(base.risk_level, 1):
+                base.risk_level = it.risk_level
+            base.requires_vision = base.requires_vision or it.requires_vision
+            base.is_mandatory = base.is_mandatory or it.is_mandatory
+            if len(it.requirement_text) > len(base.requirement_text):
+                base.requirement_text = it.requirement_text
+            if it.tender_source and it.tender_source not in base.tender_source:
+                combined_src = f"{base.tender_source} / {it.tender_source}".strip(" /")
+                base.tender_source = combined_src[:60]
+            base.search_keywords = list(dict.fromkeys(base.search_keywords + it.search_keywords))[:8]
+            merged_tokens[dup_idx] = (
+                merged_tokens[dup_idx][0],
+                _norm_clause_tokens(f"{base.title} {base.requirement_text}"),
+            )
+
+    for idx, it in enumerate(merged, start=1):
+        it.item_id = f"CHK-{idx:03d}"
+        it.order_index = idx - 1
+    return merged
+
+
+def _ensure_mandatory_clause_coverage(
+    checklist: list[ChecklistItem],
+    tender_ast: DocumentAST,
+    target_lot: str | None = None,
+) -> list[ChecklistItem]:
+    """Ensure every ★/▲ clause in the target lot is covered in `checklist` (auto-injecting missing ones)."""
+    clauses = extract_mandatory_clauses(tender_ast, target_lot)
+    if not clauses:
+        return checklist
+
+    item_tokens = [
+        _norm_clause_tokens(f"{it.title} {it.requirement_text} {' '.join(it.search_keywords)}")
+        for it in checklist
+    ]
+
+    for cl in clauses:
+        cl_text = f"{cl['title']} {cl['requirement_text']}"
+        cl_toks = _norm_clause_tokens(cl_text)
+        cl_codes = {c.lower() for c in _SPEC_CODE_RE.findall(cl_text)}
+        best_idx: int | None = None
+        best_cov = 0.0
+        for idx, it_toks in enumerate(item_tokens):
+            if not cl_toks or not it_toks:
+                continue
+            # If the mandatory clause specifies concrete standard/product codes (e.g. ISO27001, SM4, DM8),
+            # require at least one matching code so ISO20000 doesn't falsely "cover" ★ISO27001.
+            if cl_codes:
+                it_raw = f"{checklist[idx].title} {checklist[idx].requirement_text} {' '.join(checklist[idx].search_keywords)}".lower()
+                if not any(code in it_raw for code in cl_codes):
+                    continue
+            cov = len(cl_toks & it_toks) / len(cl_toks)
+            if cov > best_cov:
+                best_cov = cov
+                best_idx = idx
+
+        if best_idx is not None and best_cov >= 0.45:
+            matched_it = checklist[best_idx]
+            matched_it.is_mandatory = True
+            if cl["marker"] == "★":
+                matched_it.risk_level = "fatal"
+                if "★" not in matched_it.title and "★" not in matched_it.requirement_text:
+                    matched_it.requirement_text = f"【★实质性条款】{matched_it.requirement_text}"
+        else:
+            next_idx = len(checklist) + 1
+            new_item = ChecklistItem(
+                item_id=f"CHK-{next_idx:03d}",
+                order_index=next_idx - 1,
+                category=normalize_category(cl["category"]),
+                title=cl["title"],
+                requirement_text=cl["requirement_text"],
+                tender_source=cl["tender_source"],
+                risk_level=cl["risk_level"],
+                is_mandatory=True,
+                requires_vision=bool(cl["requires_vision"]),
+                search_keywords=cl["search_keywords"],
+                enabled=True,
+            )
+            checklist.append(new_item)
+            item_tokens.append(cl_toks)
+
+    return checklist
+
 
 _RUNNING_TASKS: dict[str, asyncio.Task[Any]] = {}
 
@@ -374,10 +674,29 @@ async def generate_inspection_plan(
             role="master",
             system_prompt=MASTER_PLANNER_SYSTEM_PROMPT,
             user_prompt=planner_user_prompt,
-            temperature=0.1,
+            temperature=0.0,
             max_tokens=16384,
         )
 
+        # Single-shot repair retry if planner returned an empty or non-list `items` field
+        raw_items_check = plan_json.get("items") if isinstance(plan_json, dict) else None
+        if not isinstance(raw_items_check, list) or not any(
+            isinstance(x, dict) and x.get("title") for x in raw_items_check
+        ):
+            retry_prompt = (
+                planner_user_prompt
+                + "\n\n【格式纠错】：上一次返回的 JSON 缺少有效的 items 检查项数组。请务必返回包含非空 items 数组的完整 JSON 对象。"
+            )
+            plan_json, _, _ = await LLM_GATEWAY.chat_json(
+                project_id=project_id,
+                role="master",
+                system_prompt=MASTER_PLANNER_SYSTEM_PROMPT,
+                user_prompt=retry_prompt,
+                temperature=0.0,
+                max_tokens=16384,
+            )
+
+        was_truncated = bool(plan_json.get("_truncated"))
         final_lot = str(plan_json.get("target_lot") or detected_lot or "").strip().upper()
         if final_lot and final_lot != (detected_lot or ""):
             def _rescan_and_sync_cache() -> None:
@@ -390,33 +709,37 @@ async def generate_inspection_plan(
             response_ast.metadata["target_lot"] = final_lot
             await asyncio.to_thread(save_ast_cache, response_ast)
         raw_items = plan_json.get("items") or []
-        valid_cats = set(CATEGORY_LABELS.keys())
 
         checklist: list[ChecklistItem] = []
         for idx, raw in enumerate(raw_items, start=1):
             if not isinstance(raw, dict) or not raw.get("title"):
                 continue
-            cat = str(raw.get("category", "procurement_req")).strip()
-            if cat not in valid_cats:
-                cat = "procurement_req"
-            risk = str(raw.get("risk_level", "score_loss")).strip()
-            if risk not in ("fatal", "score_loss", "minor"):
-                risk = "score_loss"
+            title_str = str(raw.get("title", "")).strip()[:60]
+            req_str = str(raw.get("requirement_text", "")).strip()
+            cat = normalize_category(raw.get("category", "procurement_req"))
+            has_star, has_tri = has_mandatory_clause_marker(f"{title_str} {req_str}")
+            risk = normalize_risk_level(raw.get("risk_level", "score_loss"), context_text=f"{title_str} {req_str}")
+            is_mand = bool(raw.get("is_mandatory", False)) or has_star or has_tri or risk == "fatal"
             kws = [str(k).strip() for k in (raw.get("search_keywords") or []) if str(k).strip()]
             checklist.append(
                 ChecklistItem(
                     item_id=f"CHK-{idx:03d}",
                     order_index=idx - 1,
-                    category=cat,  # type: ignore[arg-type]
-                    title=str(raw.get("title", "")).strip()[:60],
-                    requirement_text=str(raw.get("requirement_text", "")).strip(),
+                    category=cat,
+                    title=title_str,
+                    requirement_text=req_str,
                     tender_source=str(raw.get("tender_source", "")).strip()[:60],
-                    risk_level=risk,  # type: ignore[arg-type]
+                    risk_level=risk,
+                    is_mandatory=is_mand,
                     requires_vision=bool(raw.get("requires_vision", False)),
                     search_keywords=kws[:8],
                     enabled=True,
                 )
             )
+
+        # Deduplicate overlapping planner items and guarantee every ★/▲ clause in target lot is covered
+        checklist = _deduplicate_checklist_items(checklist)
+        checklist = _ensure_mandatory_clause_coverage(checklist, tender_ast, final_lot or None)
 
         # Always ensure a dedicated Global Redline & Consistency item exists
         if not any("全局形式红线" in it.title or "防串标" in it.title for it in checklist):
@@ -430,6 +753,7 @@ async def generate_inspection_plan(
                     requirement_text="封面项目名称、项目编号、分标号、联系人及电话填写完整；全篇无“（待补充）/XXXX/空章节”等未完稿标记；函件抬头与页眉页脚无其他采购人名称或非本标段名称混入；各法定文书落款签章位齐备。",
                     tender_source="第一章及第四章响应文件编制规范",
                     risk_level="fatal",
+                    is_mandatory=True,
                     requires_vision=False,
                     search_keywords=["封面", "磋商书", "待补充", "授权书"],
                     enabled=True,
@@ -456,6 +780,7 @@ async def generate_inspection_plan(
                     requirement_text=f"核查投标文件对应表格/内嵌附件是否与招标文件内嵌 Excel 模板（{tpl_names}）保持列数、表头字段、列顺序与固定行项一致，且无空白漏填或待补充占位符。",
                     tender_source="招标文件内嵌 Excel 模板附件",
                     risk_level="fatal",
+                    is_mandatory=True,
                     requires_vision=False,
                     search_keywords=["报价表", "模板", "分项报价", "偏离表", "明细表"],
                     enabled=True,
@@ -527,6 +852,8 @@ async def generate_inspection_plan(
         intro = str(plan_json.get("plan_intro") or "").strip()
         if not intro:
             intro = f"已锁定 **{final_lot + '标段' if final_lot else '全部要求'}**，共提取 **{len(checklist)} 项**核查条款与 **{len(scoring_plan.criteria)} 项**评分指标。"
+        if was_truncated:
+            intro += "（规划输出触及长度上限，已自动抢救已输出条款并补齐 ★/▲ 强制条款）"
 
         plan_lines = [
             intro,
@@ -699,7 +1026,7 @@ async def handle_user_chat(project_id: str, user_text: str) -> ChatMessage:
         role="master",
         system_prompt=MASTER_CHAT_SYSTEM_PROMPT,
         user_prompt=context_prompt,
-        temperature=0.2,
+        temperature=0.1,
         max_tokens=4096,
     )
 

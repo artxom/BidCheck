@@ -13,7 +13,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from openai import AsyncOpenAI, BadRequestError
+from openai import (
+    APIConnectionError,
+    AsyncOpenAI,
+    AuthenticationError,
+    BadRequestError,
+    InternalServerError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 
 from backend.config import (
     NON_CHAT_MODEL_RE,
@@ -32,40 +41,150 @@ from backend.schemas import AppSettings, ProviderConfig, RoleRouteConfig, Teleme
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+
+
+def _strip_reasoning_markup(raw_text: str) -> str:
+    """Remove <think> blocks, including orphan open/close tags emitted by some reasoning proxies."""
+    text = THINK_TAG_RE.sub("", raw_text or "")
+    close_idx = text.lower().rfind("</think>")
+    if close_idx != -1:
+        # Orphan closing tag: everything before it is chain-of-thought
+        text = text[close_idx + len("</think>") :]
+    text = re.sub(r"</?think>", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
+def _scan_json_objects(text: str, max_starts: int = 400) -> list[tuple[int, dict[str, Any]]]:
+    """Return every top-level JSON object decodable from `text` as (span_length, obj)."""
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, dict[str, Any]]] = []
+    pos = 0
+    starts = 0
+    while starts < max_starts:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        starts += 1
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            found.append((end - idx, obj))
+        pos = max(end, idx + 1)
+    return found
 
 
 def extract_json_payload(raw_text: str) -> dict[str, Any]:
-    """Robustly parse a JSON object from LLM output, stripping <think> blocks and markdown code fences."""
-    cleaned = THINK_TAG_RE.sub("", raw_text or "").strip()
-    m_fence = CODE_FENCE_RE.search(cleaned)
-    if m_fence:
-        cleaned = m_fence.group(1).strip()
+    """Robustly parse a JSON object from LLM output, stripping <think> blocks and markdown code fences.
 
-    # Try direct parse first
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            return parsed
-        if isinstance(parsed, list):
-            return {"items": parsed}
-    except Exception:
-        pass
+    Strategy: fenced blocks (last first, allowing trailing commas) -> whole text -> largest decodable
+    top-level object (tolerating prose before/after and trailing commas).
+    """
+    cleaned = _strip_reasoning_markup(raw_text)
+    fences = [f.strip() for f in reversed(CODE_FENCE_RE.findall(cleaned)) if f.strip()]
 
-    # Locate outermost '{' ... '}'
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        candidate = cleaned[start : end + 1]
-        # Remove trailing commas before } or ]
-        candidate_fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
-        try:
-            parsed = json.loads(candidate_fixed)
+    # 1. Prefer the last valid fenced JSON block (often the final answer after illustrative examples)
+    for cand in [*fences, cleaned]:
+        for variant in (cand, TRAILING_COMMA_RE.sub(r"\1", cand)):
+            try:
+                parsed = json.loads(variant)
+            except Exception:
+                continue
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
-            pass
+            if isinstance(parsed, list):
+                return {"items": parsed}
+
+    # 2. Fallback: scan for top-level JSON objects embedded in surrounding prose
+    for cand in [*fences, cleaned]:
+        for variant in (cand, TRAILING_COMMA_RE.sub(r"\1", cand)):
+            objs = _scan_json_objects(variant)
+            if objs:
+                # The largest object is the actual answer; small ones are usually inline examples
+                return max(objs, key=lambda x: x[0])[1]
 
     raise ValueError(f"大模型返回内容未能解析为有效 JSON: {cleaned[:200]}")
+
+
+def repair_truncated_json(raw_text: str) -> dict[str, Any] | None:
+    """Salvage the longest valid prefix of a JSON object truncated by max_tokens.
+
+    Cuts back to the last complete element boundary (avoiding half-emitted objects inside arrays)
+    and closes every still-open container. Returns None when nothing usable can be recovered.
+    """
+    text = _strip_reasoning_markup(raw_text)
+    m_open_fence = re.search(r"```(?:json)?\s*", text, re.IGNORECASE)
+    if m_open_fence:
+        text = text[m_open_fence.end() :]
+    start = text.find("{")
+    if start == -1:
+        return None
+    body = text[start:]
+
+    stack: list[str] = []
+    in_str = False
+    escape = False
+    clean_cuts: list[tuple[int, str]] = []  # boundaries where every array element is complete
+    fallback_cuts: list[tuple[int, str]] = []
+    for i, ch in enumerate(body):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack:
+                break
+            stack.pop()
+            if not stack:
+                try:
+                    obj = json.loads(body[: i + 1])
+                    return obj if isinstance(obj, dict) else None
+                except ValueError:
+                    return None
+            cut = (i + 1, "".join(reversed(stack)))
+            # Complete object/array closed at top level or directly inside an array
+            if "]" not in stack[:-1]:
+                clean_cuts.append(cut)
+            else:
+                fallback_cuts.append(cut)
+        elif ch == "," and stack:
+            cut = (i, "".join(reversed(stack)))
+            # Only treat comma as a clean cut at top-level dict or between elements of a top-level array
+            if len(stack) == 1 or (stack[-1] == "]" and "]" not in stack[:-1]):
+                clean_cuts.append(cut)
+            else:
+                fallback_cuts.append(cut)
+
+    for pool in (clean_cuts, fallback_cuts):
+        for end_idx, closers in reversed(pool[-80:]):
+            snippet = TRAILING_COMMA_RE.sub(r"\1", body[:end_idx] + closers)
+            try:
+                obj = json.loads(snippet)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj:
+                return obj
+    return None
+
+
+def estimate_text_tokens(text: str) -> int:
+    """Rough token estimate for providers that omit `usage`: CJK ≈ 0.75 tok/char, other ≈ 0.25 tok/char."""
+    if not text:
+        return 0
+    cjk = len(CJK_CHAR_RE.findall(text))
+    return int(cjk * 0.75 + (len(text) - cjk) / 4) + 1
 
 
 class ProjectEventBus:
@@ -75,6 +194,7 @@ class ProjectEventBus:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._active_calls: dict[str, dict[str, int]] = {}
         self._run_start_ts: dict[str, float] = {}
+        self._run_base_completed: dict[str, int] = {}
         self._item_durations: dict[str, deque[float]] = {}
 
     def subscribe(self, project_id: str) -> asyncio.Queue[dict[str, Any]]:
@@ -100,8 +220,9 @@ class ProjectEventBus:
                 except Exception:
                     pass
 
-    def mark_run_started(self, project_id: str) -> None:
+    def mark_run_started(self, project_id: str, base_completed: int = 0) -> None:
         self._run_start_ts[project_id] = time.monotonic()
+        self._run_base_completed[project_id] = max(0, int(base_completed))
         self._item_durations[project_id] = deque(maxlen=30)
 
     def record_item_finished(self, project_id: str, duration_sec: float) -> None:
@@ -156,8 +277,10 @@ class ProjectEventBus:
                 cur.eta_seconds = None
             else:
                 remaining = max(0, cur.total_items - cur.completed_items)
-                if cur.completed_items >= 1 and remaining > 0:
-                    rate = cur.completed_items / elapsed  # items per second (naturally accounts for concurrency!)
+                base_done = self._run_base_completed.get(project_id, 0)
+                run_done = max(0, cur.completed_items - base_done)
+                if run_done >= 1 and remaining > 0:
+                    rate = run_done / elapsed  # items per second for THIS run (accurate on recheck!)
                     cur.eta_seconds = max(2, int(remaining / max(rate, 0.02)))
                 elif remaining > 0 and cur.estimated_plan_seconds > 0:
                     cur.eta_seconds = max(3, int(cur.estimated_plan_seconds - elapsed))
@@ -194,6 +317,21 @@ class LLMGateway:
     """Unified multi-provider OpenAI-compatible client with 4-role routing, concurrency limiting & retries."""
 
     _MODELS_CACHE_TTL = 300.0
+    # Backoff (seconds) before attempt #2, #3 for transient errors (rate limit / timeout / 5xx / bad JSON)
+    _RETRY_DELAYS: tuple[float, ...] = (1.2, 3.5)
+    _MAX_RETRY_AFTER = 20.0
+
+    @staticmethod
+    def _retry_after_seconds(exc: Exception) -> float | None:
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None)
+        if not headers:
+            return None
+        try:
+            val = headers.get("retry-after")
+            return float(val) if val is not None else None
+        except (TypeError, ValueError):
+            return None
 
     def __init__(self) -> None:
         self._semaphores: dict[tuple[str, int], asyncio.Semaphore] = {}
@@ -240,10 +378,11 @@ class LLMGateway:
         system_prompt: str,
         user_prompt: str,
         image_paths: list[Path] | None = None,
-        temperature: float = 0.1,
+        temperature: float = 0.0,
         max_tokens: int = 4096,
         reasoning_effort: str | None = "low",
         response_json: bool = True,
+        required_keys: tuple[str, ...] | None = None,
     ) -> tuple[dict[str, Any], str, int]:
         """Invoke the configured role model and parse JSON output. Returns (parsed_dict, model_name, duration_ms)."""
         provider, route = self.resolve_role(role)
@@ -274,18 +413,25 @@ class LLMGateway:
         model_id = route.model.strip()
         m_lower = model_id.lower()
 
+        # Long structured outputs (planner, 16k tokens) need more wall-clock than short worker verdicts
+        call_timeout = float(min(600, max(180, max_tokens // 40)))
+        max_attempts = len(self._RETRY_DELAYS) + 1
+
         async with sem:
             EVENT_BUS.mark_call_delta(project_id, role, +1)
             await EVENT_BUS.sync_and_broadcast_telemetry(project_id)
             last_err: Exception | None = None
+            base_messages = messages
+            client: Any = None
             try:
                 client = AsyncOpenAI(
                     api_key=provider.api_key.strip(),
                     base_url=provider.base_url.strip(),
-                    timeout=180.0,
+                    timeout=call_timeout,
                     max_retries=0,
                 )
-                for attempt in range(2):
+                for attempt in range(max_attempts):
+                    raw_content = ""
                     try:
                         caps = self._model_caps.get(model_id, {})
                         eff_max_tokens = max_tokens
@@ -380,16 +526,16 @@ class LLMGateway:
                         assert resp is not None
                         duration_ms = int((time.perf_counter() - t0) * 1000)
 
-                        choice = resp.choices[0]
-                        raw_content = choice.message.content or ""
+                        choices = getattr(resp, "choices", None) or []
+                        if not choices:
+                            raise ValueError("模型接口返回空的 choices 列表")
+                        choice = choices[0]
+                        msg_obj = getattr(choice, "message", None)
+                        raw_content = (getattr(msg_obj, "content", None) or "") if msg_obj is not None else ""
                         finish_reason = getattr(choice, "finish_reason", None)
                         usage = getattr(resp, "usage", None)
                         p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
                         c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-                        if p_tok == 0 and c_tok == 0:
-                            # Fallback estimation if a third-party proxy omits usage object
-                            p_tok = max(100, len(system_prompt + user_prompt) // 2 + (len(image_paths or []) * 750))
-                            c_tok = max(30, len(raw_content) // 2)
 
                         cached_tok = 0
                         reasoning_tok = 0
@@ -418,6 +564,18 @@ class LLMGateway:
                                     reasoning_tok = max(0, int(raw_rt))
                                 except (TypeError, ValueError):
                                     reasoning_tok = 0
+
+                        # Fallback token estimation when proxy omits either prompt_tokens or completion_tokens
+                        if p_tok == 0:
+                            p_tok = max(
+                                100,
+                                estimate_text_tokens(system_prompt + user_prompt)
+                                + (len(image_paths or []) * 750),
+                            )
+                            if cached_tok > p_tok:
+                                cached_tok = 0
+                        if c_tok == 0 and (raw_content.strip() or reasoning_tok > 0):
+                            c_tok = max(30, reasoning_tok + estimate_text_tokens(raw_content))
 
                         direct_cost = None
                         if usage is not None:
@@ -463,23 +621,94 @@ class LLMGateway:
                                 raise NonRetryableLLMError(
                                     f"模型输出达到上限被截断（{model_id} 思考消耗 {reasoning_tok or c_tok} tokens，正文输出 0 字符）"
                                 )
+                            # Only accept as non-truncated if the entire cleaned payload parses intact
+                            cleaned_trunc = _strip_reasoning_markup(raw_content)
+                            m_f = CODE_FENCE_RE.search(cleaned_trunc)
+                            strict_cand = m_f.group(1).strip() if m_f else cleaned_trunc
+                            parsed_whole: dict[str, Any] | None = None
                             try:
-                                parsed = extract_json_payload(raw_content)
-                            except Exception as parse_exc:
+                                maybe = json.loads(TRAILING_COMMA_RE.sub(r"\1", strict_cand))
+                                if isinstance(maybe, dict):
+                                    parsed_whole = maybe
+                            except Exception:
+                                parsed_whole = None
+
+                            if parsed_whole is not None:
+                                parsed = parsed_whole
+                            else:
+                                # Salvage every fully-emitted element (e.g. first 38 of 45 planner items)
+                                salvaged = repair_truncated_json(raw_content)
+                                is_usable = bool(salvaged) and (
+                                    (isinstance(salvaged.get("items"), list) and len(salvaged["items"]) > 0)
+                                    or len(salvaged) >= 2
+                                )
+                                if not is_usable or salvaged is None:
+                                    raise NonRetryableLLMError(
+                                        f"模型输出达到上限被截断（{model_id} 思考消耗 {reasoning_tok or c_tok} tokens，正文输出 {len(raw_content.strip())} 字符未闭合）"
+                                    )
+                                parsed = salvaged
+                                parsed["_truncated"] = True
+                            if required_keys and any(k not in parsed for k in required_keys):
+                                missing_ks = [k for k in required_keys if k not in parsed]
                                 raise NonRetryableLLMError(
-                                    f"模型输出达到上限被截断（{model_id} 思考消耗 {reasoning_tok or c_tok} tokens，正文输出 {len(raw_content.strip())} 字符未闭合）"
-                                ) from parse_exc
+                                    f"模型输出达到上限被截断，缺少关键字段：{', '.join(missing_ks)}"
+                                )
                         else:
-                            parsed = extract_json_payload(raw_content)
+                            parse_source = raw_content
+                            if not parse_source.strip() and msg_obj is not None:
+                                rc = getattr(msg_obj, "reasoning_content", None) or (
+                                    (getattr(msg_obj, "model_extra", None) or {}).get("reasoning_content")
+                                )
+                                if isinstance(rc, str) and rc.strip():
+                                    parse_source = rc
+                            parsed = extract_json_payload(parse_source)
+                            if required_keys:
+                                missing_ks = [k for k in required_keys if k not in parsed]
+                                if missing_ks:
+                                    raise ValueError(f"JSON 缺少必填字段: {', '.join(missing_ks)}")
                         return parsed, route.model, duration_ms
                     except (NonRetryableLLMError, asyncio.CancelledError):
                         raise
+                    except (AuthenticationError, PermissionDeniedError, NotFoundError) as fatal_exc:
+                        # Wrong key / no access / unknown model: retrying cannot succeed
+                        raise NonRetryableLLMError(
+                            f"模型接口拒绝请求（{type(fatal_exc).__name__}）：{str(fatal_exc)[:160]}"
+                        ) from fatal_exc
+                    except ValueError as parse_exc:
+                        # Malformed JSON: re-ask once with the bad output and an explicit repair instruction
+                        last_err = parse_exc
+                        if raw_content.strip():
+                            messages = [
+                                *base_messages,
+                                {"role": "assistant", "content": raw_content[:6000]},
+                                {
+                                    "role": "user",
+                                    "content": "上一条回复不是合法的 JSON 对象。请严格按系统提示要求的字段，仅输出一个完整、可被 json.loads 解析的 JSON 对象，不要输出任何解释或代码围栏。",
+                                },
+                            ]
+                        if attempt < max_attempts - 1:
+                            await asyncio.sleep(min(self._RETRY_DELAYS[attempt], 1.2))
                     except Exception as exc:
                         last_err = exc
-                        if attempt == 0:
-                            await asyncio.sleep(1.2)
+                        if attempt < max_attempts - 1:
+                            delay = self._RETRY_DELAYS[attempt]
+                            if isinstance(exc, RateLimitError):
+                                ra = self._retry_after_seconds(exc)
+                                delay = min(self._MAX_RETRY_AFTER, max(delay * 2, ra or 0.0))
+                            elif not isinstance(exc, (APIConnectionError, InternalServerError)):
+                                delay = min(delay, 1.2)
+                            await asyncio.sleep(delay)
                 raise last_err or RuntimeError("LLM 调用失败")
             finally:
+                if client is not None:
+                    close_fn = getattr(client, "close", None)
+                    if callable(close_fn):
+                        try:
+                            res = close_fn()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:
+                            pass
                 EVENT_BUS.mark_call_delta(project_id, role, -1)
                 await EVENT_BUS.sync_and_broadcast_telemetry(project_id)
 

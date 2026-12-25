@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
+import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from backend.agents.scoring_engine import score_single_criterion
-from backend.db import append_message, get_project, save_scoring_plan, upsert_checklist_item
+from backend.db import (
+    append_message,
+    get_project,
+    save_scoring_plan,
+    update_scoring_criterion,
+    upsert_checklist_item,
+)
 from backend.llm.gateway import EVENT_BUS, LLM_GATEWAY
 from backend.llm.prompts import TEXT_WORKER_SYSTEM_PROMPT, VISION_WORKER_SYSTEM_PROMPT
 from backend.parsers.indexer import (
@@ -16,21 +25,366 @@ from backend.parsers.indexer import (
     extract_media_jpeg,
     parse_and_cache_document,
 )
-from backend.parsers.models import DeterministicFinding, DocumentAST, SectionNode
-from backend.schemas import CATEGORY_LABELS, ChecklistItem, MatchedSectionRef, ScoringCriterionItem
+from backend.parsers.models import DeterministicFinding, DocumentAST, EmbeddedSpreadsheet, SectionNode
+from backend.schemas import (
+    CATEGORY_LABELS,
+    ChecklistItem,
+    MatchedSectionRef,
+    ScoringCriterionItem,
+    TextWorkerResponsePayload,
+    VisionWorkerResponsePayload,
+)
+
+# Per-item safety timeout (seconds) so one hung API call cannot stall an entire concurrent batch
+WORKER_ITEM_TIMEOUT_SEC: float = 240.0
+
+_COMPACT_STRIP_RE = re.compile(r"[^\u4e00-\u9fa5a-z0-9.%]+")
+_EXPLICIT_QUOTE_RE = re.compile(r"[“\"「『]([^”\"」』]{4,120})[”\"」』]")
+_ELLIPSIS_SPLIT_RE = re.compile(r"(?:\.{2,}|…+|……)")
+_SIGNIFICANT_NUM_RE = re.compile(r"(?:[a-z]{2,}\d+[a-z0-9\-]*|\d+(?:\.\d+)?%?)")
+_CITATION_META_RE = re.compile(
+    r"(?:(?<![a-z0-9])[pP]\d+(?:\s*[-~–—]\s*[pP]?\d+)?|第\s*\d+\s*页|\b(?:sec|tbl|img|att|xls)_[a-z0-9_]+\b)",
+    re.IGNORECASE,
+)
+_FATAL_DET_RULE_TYPES = (
+    "placeholder_text",
+    "empty_section",
+    "empty_table_cell",
+    "template_format_mismatch",
+    "wrong_entity_or_lot",
+    "cover_blank",
+)
+_GENERIC_EXCERPT_WORDS = {
+    "已提供", "已附", "已响应", "满足", "完全满足", "符合", "要求", "相关", "内容",
+    "材料", "证明", "扫描件", "复印件", "章节", "表格", "响应", "投标", "文件",
+    "承诺", "具备", "提供", "完整", "齐全", "清晰", "有效", "情况", "说明",
+}
+
+
+@dataclass
+class QuoteVerificationResult:
+    verified: bool | None = None
+    verified_quotes: list[str] = field(default_factory=list)
+    unverified_quotes: list[str] = field(default_factory=list)
+    relocated_sections: list[MatchedSectionRef] = field(default_factory=list)
+    should_downgrade: bool = False
+    note: str = ""
+
+
+def _compact_quote_text(text: str) -> str:
+    """Normalize text for verbatim matching (NFKC, lowercase, strip whitespace/punctuation/markdown)."""
+    nfkc = unicodedata.normalize("NFKC", text or "").lower()
+    return _COMPACT_STRIP_RE.sub("", nfkc)
+
+
+def _extract_significant_numbers(text: str) -> set[str]:
+    """Extract significant numeric/standard tokens (e.g. '1500', '99.99%', 'iso9001', 'cmmi5')."""
+    nfkc = unicodedata.normalize("NFKC", text or "").lower()
+    # Normalize thousands separators (1,500 -> 1500) and spaced codes (ISO 9001 -> iso9001)
+    nfkc = re.sub(r"(?<=\d),(?=\d{3}\b)", "", nfkc)
+    nfkc = re.sub(r"([a-z]{2,})\s+(\d)", r"\1\2", nfkc)
+    out: set[str] = set()
+    for m in _SIGNIFICANT_NUM_RE.findall(nfkc):
+        # Ignore bare single digits like "1" or "2" (often list/chapter numbers) unless paired with % or letters
+        if len(m) >= 2 or "%" in m or "." in m:
+            out.add(m)
+    return out
+
+
+def _build_section_corpus(
+    sec: SectionNode,
+    xls_by_id: dict[str, EmbeddedSpreadsheet],
+) -> tuple[str, int]:
+    """Build full searchable raw text of a section (including full tables & embedded Excel rows)."""
+    parts: list[str] = [sec.title, sec.breadcrumb]
+    body_chars = 0
+    if sec.paragraphs:
+        p_txt = "\n".join(sec.paragraphs)
+        parts.append(p_txt)
+        body_chars += len(p_txt)
+    for tbl in sec.tables:
+        if tbl.headers:
+            parts.append(" ".join(tbl.headers))
+        for row in tbl.rows:
+            row_txt = " ".join(c for c in row if c)
+            parts.append(row_txt)
+            body_chars += len(row_txt)
+        if tbl.markdown:
+            parts.append(tbl.markdown)
+    for xid in sec.embedded_spreadsheets:
+        xobj = xls_by_id.get(xid)
+        if xobj:
+            parts.append(f"{xobj.filename} {xobj.context_text}")
+            for sh in xobj.sheets:
+                parts.append(f"{sh.sheet_name} {' '.join(sh.headers)}")
+                for row in sh.rows:
+                    row_txt = " ".join(str(c) for c in row if c)
+                    parts.append(row_txt)
+                    body_chars += len(row_txt)
+                if sh.markdown:
+                    parts.append(sh.markdown)
+    return "\n".join(parts), body_chars
+
+
+def _quote_exists_in_corpus(quote: str, corpus_compact: str, corpus_nums: set[str]) -> bool:
+    """Verify that `quote` appears verbatim in `corpus_compact` without altered numeric/code tokens."""
+    q_compact = _compact_quote_text(quote)
+    if not q_compact:
+        return False
+    # Check every significant number/code in quote actually exists in the source corpus (exact token match)
+    q_nums = _extract_significant_numbers(quote)
+    for num in q_nums:
+        if num not in corpus_nums:
+            return False
+
+    # Support ellipsis-shortened verbatim excerpts: every substantive segment must match verbatim
+    raw_segs = [s.strip() for s in _ELLIPSIS_SPLIT_RE.split(quote) if s.strip()]
+    segs_compact = [_compact_quote_text(s) for s in raw_segs]
+    segs_compact = [s for s in segs_compact if len(s) >= 3]
+    if not segs_compact:
+        return q_compact in corpus_compact
+
+    return all(seg in corpus_compact for seg in segs_compact)
+
+
+def _cn_bigrams_for_grounding(text: str) -> set[str]:
+    cleaned = unicodedata.normalize("NFKC", text or "").lower()
+    for w in _GENERIC_EXCERPT_WORDS:
+        cleaned = cleaned.replace(w, " ")
+    out: set[str] = set()
+    for asc in re.findall(r"[a-z0-9]{2,}", cleaned):
+        out.add(asc)
+    cn = re.sub(r"[^\u4e00-\u9fa5]", "", cleaned)
+    for i in range(len(cn) - 1):
+        out.add(cn[i : i + 2])
+    return out
+
+
+def verify_worker_quotes(
+    compliance_status: str,
+    verbatim_quotes: list[str],
+    evidence_excerpt: str,
+    matched_sections: list[MatchedSectionRef],
+    candidate_sections: list[SectionNode],
+    response_ast: DocumentAST,
+    requires_vision: bool = False,
+    collected_media_ids: list[str] | None = None,
+    vision_verified: bool = False,
+    skip_empty_quote_penalty: bool = False,
+) -> QuoteVerificationResult:
+    """Post-hoc verify that cited quotes / evidence really exist in the response document text.
+
+    Downgrades unverifiable `"passed"` findings so hallucinated quotes or altered numbers cannot pass.
+    """
+    if compliance_status == "missing":
+        return QuoteVerificationResult(verified=None)
+
+    xls_by_id = {x.attachment_id: x for x in response_ast.embedded_spreadsheets}
+    sec_by_id = {s.section_id: s for s in response_ast.sections}
+
+    # Build primary corpus from matched sections (and secondary from candidates)
+    matched_ids = {m.section_id for m in matched_sections}
+    matched_objs = [sec_by_id[sid] for sid in matched_ids if sid in sec_by_id]
+    matched_raw_parts: list[str] = []
+    matched_body_chars = 0
+    for s in matched_objs:
+        raw_t, b_chars = _build_section_corpus(s, xls_by_id)
+        matched_raw_parts.append(raw_t)
+        matched_body_chars += b_chars
+
+    cand_objs = [s for s in candidate_sections if s.section_id not in matched_ids]
+    cand_corpora: list[tuple[SectionNode, str, set[str]]] = []
+    cand_raw_parts: list[str] = []
+    for s in cand_objs:
+        raw_t, _ = _build_section_corpus(s, xls_by_id)
+        cand_raw_parts.append(raw_t)
+        cand_corpora.append((s, _compact_quote_text(raw_t), _extract_significant_numbers(raw_t)))
+
+    primary_raw = "\n".join(matched_raw_parts)
+    primary_compact = _compact_quote_text(primary_raw)
+    primary_nums = _extract_significant_numbers(primary_raw)
+
+    # Also include cover_lines & headers_footers for global/cover checks
+    cover_raw = "\n".join((response_ast.cover_lines or []) + (response_ast.headers_footers or []))
+    if cover_raw:
+        primary_compact += _compact_quote_text(cover_raw)
+        primary_nums |= _extract_significant_numbers(cover_raw)
+
+    # 1. Explicit verbatim_quotes verification (strict)
+    clean_quotes = [q.strip() for q in verbatim_quotes if q and len(_compact_quote_text(q)) >= 3]
+    if clean_quotes:
+        verified_q: list[str] = []
+        unverified_q: list[str] = []
+        relocated: list[MatchedSectionRef] = []
+        relocated_ids: set[str] = set(matched_ids)
+        full_ast_corpora: list[tuple[SectionNode, str, set[str]]] | None = None
+
+        for q in clean_quotes:
+            if _quote_exists_in_corpus(q, primary_compact, primary_nums):
+                verified_q.append(q)
+                continue
+
+            # Check candidate sections in case LLM picked a sibling section_id
+            found_sec: SectionNode | None = None
+            for s_obj, s_comp, s_nums in cand_corpora:
+                if _quote_exists_in_corpus(q, s_comp, s_nums):
+                    found_sec = s_obj
+                    break
+
+            # Last resort: scan remaining sections of response_ast so true quotes aren't falsely rejected
+            if found_sec is None:
+                if full_ast_corpora is None:
+                    seen_set = matched_ids | {s.section_id for s in cand_objs}
+                    full_ast_corpora = []
+                    for s_obj in response_ast.sections:
+                        if s_obj.section_id in seen_set:
+                            continue
+                        raw_t, _ = _build_section_corpus(s_obj, xls_by_id)
+                        full_ast_corpora.append(
+                            (s_obj, _compact_quote_text(raw_t), _extract_significant_numbers(raw_t))
+                        )
+                for s_obj, s_comp, s_nums in full_ast_corpora:
+                    if _quote_exists_in_corpus(q, s_comp, s_nums):
+                        found_sec = s_obj
+                        break
+
+            if found_sec is not None:
+                verified_q.append(q)
+                if found_sec.section_id not in relocated_ids:
+                    relocated_ids.add(found_sec.section_id)
+                    relocated.append(
+                        MatchedSectionRef(
+                            section_id=found_sec.section_id,
+                            breadcrumb=found_sec.breadcrumb,
+                            page_label=found_sec.page_label,
+                        )
+                    )
+            else:
+                unverified_q.append(q)
+
+        if unverified_q:
+            sample = unverified_q[0][:42]
+            should_down = compliance_status == "passed"
+            return QuoteVerificationResult(
+                verified=False,
+                verified_quotes=verified_q,
+                unverified_quotes=unverified_q,
+                relocated_sections=relocated,
+                should_downgrade=should_down,
+                note=f"原文引用未核实（响应文件中未找到「{sample}」）",
+            )
+        return QuoteVerificationResult(
+            verified=True,
+            verified_quotes=verified_q,
+            unverified_quotes=[],
+            relocated_sections=relocated,
+            should_downgrade=False,
+            note="已定位跨章节原文引用" if relocated else "",
+        )
+
+    # 2. No explicit verbatim_quotes provided — check if image-only or fallback-verify evidence_excerpt
+    if compliance_status != "passed":
+        return QuoteVerificationResult(verified=None)
+
+    if skip_empty_quote_penalty and evidence_excerpt.strip():
+        return QuoteVerificationResult(verified=None)
+
+    has_media = bool(collected_media_ids)
+    if (requires_vision and has_media) or (matched_body_chars < 30 and has_media):
+        return QuoteVerificationResult(
+            verified=True if vision_verified else None,
+            should_downgrade=False,
+        )
+
+    excerpt = (evidence_excerpt or "").strip()
+    if not excerpt:
+        return QuoteVerificationResult(
+            verified=False,
+            should_downgrade=True,
+            note="未提供可核验的逐字原文引用或证据摘录，已降级待复核",
+        )
+
+    # Combined corpus of matched + candidate sections for excerpt grounding
+    combined_compact = primary_compact + "".join(c[1] for c in cand_corpora)
+    combined_nums = set(primary_nums)
+    for _, _, c_nums in cand_corpora:
+        combined_nums |= c_nums
+
+    # 2a. Any explicitly quoted substring inside evidence_excerpt must exist verbatim
+    explicit_spans = [m.strip() for m in _EXPLICIT_QUOTE_RE.findall(excerpt) if len(_compact_quote_text(m)) >= 4]
+    if explicit_spans:
+        bad_spans = [sp for sp in explicit_spans if not _quote_exists_in_corpus(sp, combined_compact, combined_nums)]
+        if bad_spans:
+            return QuoteVerificationResult(
+                verified=False,
+                unverified_quotes=bad_spans,
+                should_downgrade=True,
+                note=f"证据摘录中的引文未在原文找到（「{bad_spans[0][:40]}」）",
+            )
+
+    # 2b. Any specific numeric metric / standard code cited in evidence_excerpt must exist in source
+    # Strip prompt/citation metadata (P12, 第12页, sec_0014, tbl_0001, img_0001) so references don't false-positive.
+    excerpt_for_nums = _CITATION_META_RE.sub(" ", excerpt)
+    excerpt_nums = _extract_significant_numbers(excerpt_for_nums)
+    missing_nums = [n for n in sorted(excerpt_nums) if n not in combined_nums]
+    if missing_nums:
+        return QuoteVerificationResult(
+            verified=False,
+            unverified_quotes=[excerpt[:60]],
+            should_downgrade=True,
+            note=f"证据摘录中的数值/编号未在原文找到（{', '.join(missing_nums[:3])}）",
+        )
+
+    # 2c. Lexical grounding check for non-trivial excerpts when matched/candidate sections have text
+    excerpt_compact = _compact_quote_text(excerpt)
+    if len(excerpt_compact) >= 10 and len(combined_compact) >= 15:
+        has_4gram = any(
+            excerpt_compact[i : i + 4] in combined_compact
+            for i in range(0, len(excerpt_compact) - 3)
+        )
+        ex_bg = _cn_bigrams_for_grounding(excerpt)
+        if ex_bg:
+            src_bg = _cn_bigrams_for_grounding(primary_raw + "\n" + "\n".join(cand_raw_parts))
+            overlap = len(ex_bg & src_bg) / len(ex_bg)
+        else:
+            overlap = 1.0 if has_4gram else 0.0
+        if not has_4gram and overlap < 0.25:
+            return QuoteVerificationResult(
+                verified=False,
+                unverified_quotes=[excerpt[:60]],
+                should_downgrade=True,
+                note="证据摘录与响应文件候选章节原文缺乏对应依据，已降级待复核",
+            )
+
+    return QuoteVerificationResult(verified=True, should_downgrade=False)
 
 
 def _format_candidate_sections(
     sections: list[SectionNode],
     det_by_sec: dict[str, list[DeterministicFinding]],
     response_ast: DocumentAST | None = None,
+    total_budget: int = 14000,
 ) -> str:
     if not sections:
         return "（未检索到直接匹配的候选章节）"
 
     xls_by_id = {x.attachment_id: x for x in (response_ast.embedded_spreadsheets if response_ast else [])}
+    n_sec = len(sections)
+    # Allocate higher budget to top-ranked candidates while reserving space for every candidate
+    per_sec_budgets: list[int] = []
+    if n_sec == 1:
+        per_sec_budgets = [total_budget]
+    else:
+        min_share = min(1400, total_budget // n_sec)
+        extra = max(0, total_budget - min_share * n_sec)
+        weights = [max(1, n_sec - i) for i in range(n_sec)]
+        w_sum = sum(weights)
+        for w in weights:
+            per_sec_budgets.append(min_share + int(extra * (w / w_sum)))
+
     blocks: list[str] = []
-    for sec in sections:
+    for idx, sec in enumerate(sections):
+        sec_budget = per_sec_budgets[idx]
         tbl_imgs: list[str] = []
         for t in sec.tables:
             tbl_imgs.extend(t.media_ids)
@@ -48,27 +402,41 @@ def _format_candidate_sections(
             for d in sec_dets:
                 parts.append(f"  - [{d.severity.upper()}] {d.title}: {d.detail}")
 
+        para_limit = max(800, min(2800, int(sec_budget * 0.55)))
         if sec.paragraphs:
-            p_text = "\n".join(sec.paragraphs[:45])
-            parts.append(f"【正文内容】:\n{p_text[:2800]}")
+            p_full = "\n".join(sec.paragraphs[:45])
+            if len(p_full) > para_limit or len(sec.paragraphs) > 45:
+                parts.append(f"【正文内容】:\n{p_full[:para_limit]}\n[...正文后续已截断...]")
+            else:
+                parts.append(f"【正文内容】:\n{p_full}")
 
+        tbl_limit = max(600, min(2600, int(sec_budget * 0.45)))
         for tbl in sec.tables[:4]:
-            parts.append(f"【表格 {tbl.table_id} ({tbl.row_count}行×{tbl.col_count}列)】:\n{tbl.markdown[:2600]}")
+            md = tbl.markdown
+            if len(md) > tbl_limit:
+                md = md[:tbl_limit] + "\n[...表格后续行已截断...]"
+            parts.append(f"【表格 {tbl.table_id} ({tbl.row_count}行×{tbl.col_count}列)】:\n{md}")
 
         for xid in sec.embedded_spreadsheets[:3]:
             xobj = xls_by_id.get(xid)
             if xobj:
                 for sh in xobj.sheets[:2]:
+                    smd = sh.markdown
+                    if len(smd) > 2200:
+                        smd = smd[:2200] + "\n[...工作表后续行已截断...]"
                     parts.append(
-                        f"【内嵌Excel附件 {xobj.filename}/{sh.sheet_name} ({sh.row_count}行×{sh.col_count}列)】:\n{sh.markdown[:2400]}"
+                        f"【内嵌Excel附件 {xobj.filename}/{sh.sheet_name} ({sh.row_count}行×{sh.col_count}列)】:\n{smd}"
                     )
 
         if all_imgs:
             parts.append(f"【章节内嵌扫描件/图片编号】: {', '.join(all_imgs[:15])} (共 {len(all_imgs)} 张)")
 
-        blocks.append("\n".join(parts))
+        block_txt = "\n".join(parts)
+        if len(block_txt) > sec_budget:
+            block_txt = block_txt[: max(200, sec_budget - 18)] + "\n[...章节内容已截断...]"
+        blocks.append(block_txt)
 
-    return "\n\n".join(blocks)[:14000]
+    return "\n\n".join(blocks)[: total_budget + 400]
 
 
 async def _inspect_single_item(
@@ -140,16 +508,52 @@ async def _inspect_single_item(
             role="text_worker",
             system_prompt=TEXT_WORKER_SYSTEM_PROMPT,
             user_prompt=user_prompt,
-            temperature=0.1,
+            temperature=0.0,
             max_tokens=4096,
         )
 
-        status_raw = str(res_json.get("compliance_status", "partial")).lower().strip()
-        if status_raw not in ("passed", "partial", "missing"):
+        # Schema validation & single-shot repair retry on malformed/unrecognized worker JSON
+        verification_notes: list[str] = []
+        payload: TextWorkerResponsePayload | None = None
+        try:
+            payload = TextWorkerResponsePayload.from_raw(res_json)
+        except ValueError:
+            payload = None
+
+        if payload is None or not payload.status_recognized:
+            repair_prompt = (
+                user_prompt
+                + "\n\n【格式纠错】：上一次返回的 JSON 缺少合法的 compliance_status（必须为 passed / partial / missing 之一）或结构不完整，请重新输出严格符合格式的 JSON。"
+            )
+            try:
+                retry_json, retry_model, _ = await LLM_GATEWAY.chat_json(
+                    project_id=project_id,
+                    role="text_worker",
+                    system_prompt=TEXT_WORKER_SYSTEM_PROMPT,
+                    user_prompt=repair_prompt,
+                    temperature=0.0,
+                    max_tokens=4096,
+                )
+                payload = TextWorkerResponsePayload.from_raw(retry_json)
+                used_model = retry_model
+            except Exception:
+                if payload is None:
+                    payload = TextWorkerResponsePayload(
+                        compliance_status="partial",
+                        status_recognized=False,
+                        conclusion="模型返回结构异常，已自动降级为待补充。",
+                        remediation="请人工复核该条款对应响应章节。",
+                    )
+                verification_notes.append("模型输出状态未识别，已保守降级为待补充")
+
+        status_raw = payload.compliance_status
+        if not payload.status_recognized:
             status_raw = "partial"
+            if "模型输出状态未识别" not in " ".join(verification_notes):
+                verification_notes.append("模型输出状态未识别，已保守降级为待补充")
 
         sec_by_id = {s.section_id: s for s in response_ast.sections}
-        raw_matched_ids = res_json.get("matched_section_ids") or []
+        raw_matched_ids = payload.matched_section_ids
         matched_refs: list[MatchedSectionRef] = []
         collected_media_ids: list[str] = []
 
@@ -184,22 +588,31 @@ async def _inspect_single_item(
 
         collected_media_ids = list(dict.fromkeys(collected_media_ids))[:12]
 
-        # Enforce hard deterministic guard: if matched section has fatal placeholder (e.g. "待补充"), cannot be "passed"
+        # Enforce hard deterministic guard: fatal redlines on matched section cannot be marked "passed"
+        fatal_guard_reasons: list[str] = []
         for mref in matched_refs:
             for d in det_by_sec.get(mref.section_id, []):
-                if d.severity == "fatal" and d.rule_type in (
-                    "placeholder_text",
-                    "empty_section",
-                    "empty_table_cell",
-                    "template_format_mismatch",
-                ):
+                if d.severity == "fatal" and d.rule_type in _FATAL_DET_RULE_TYPES:
                     if status_raw == "passed":
                         status_raw = "partial"
+                        fatal_guard_reasons.append(d.title)
+        if is_global_redline and status_raw == "passed":
+            global_fatals = [d for d in response_ast.deterministic_findings if d.severity == "fatal"]
+            if global_fatals:
+                status_raw = "partial"
+                fatal_guard_reasons.append(global_fatals[0].title)
         if is_template_format_item and response_ast.template_comparisons:
-            if any(tc.status == "missing" for tc in response_ast.template_comparisons) and status_raw == "passed":
+            if any(tc.status == "missing" for tc in response_ast.template_comparisons) and status_raw in (
+                "passed",
+                "partial",
+            ):
                 status_raw = "missing"
+                fatal_guard_reasons.append("缺失招标内嵌 Excel 模板对应表格")
             elif any(tc.status == "inconsistent" for tc in response_ast.template_comparisons) and status_raw == "passed":
                 status_raw = "partial"
+                fatal_guard_reasons.append("招标内嵌 Excel 模板表头或列结构不一致")
+        if fatal_guard_reasons:
+            verification_notes.append(f"命中确定性红线（{fatal_guard_reasons[0]}），禁止判为已响应")
 
         vision_verified = False
         vision_note = ""
@@ -218,6 +631,7 @@ async def _inspect_single_item(
             if not collected_media_ids:
                 if status_raw == "passed":
                     status_raw = "partial"
+                    verification_notes.append("条款要求扫描件证明，但对应章节未检测到图片")
                 vision_note = "条款要求提供扫描件/图片证明，但对应章节未检测到内嵌图片。"
             elif LLM_GATEWAY.has_configured_key("vision_worker"):
                 jpeg_paths: list[Path] = []
@@ -240,14 +654,20 @@ async def _inspect_single_item(
                             system_prompt=VISION_WORKER_SYSTEM_PROMPT,
                             user_prompt=v_prompt,
                             image_paths=jpeg_paths,
-                            temperature=0.1,
+                            temperature=0.0,
                             max_tokens=2048,
                         )
+                        v_payload = VisionWorkerResponsePayload.from_raw(v_res)
                         vision_verified = True
-                        vision_note = str(v_res.get("vision_note", "")).strip()
-                        downgrade = str(v_res.get("downgrade_to", "keep")).lower().strip()
-                        if downgrade in ("partial", "missing") and status_raw == "passed":
-                            status_raw = downgrade
+                        vision_note = v_payload.vision_note
+                        downgrade = v_payload.downgrade_to
+                        # Monotonic severity escalation: passed -> partial/missing, partial -> missing
+                        if downgrade == "missing" and status_raw in ("passed", "partial"):
+                            status_raw = "missing"
+                            verification_notes.append("视觉核验判定证明材料缺失/不符")
+                        elif downgrade == "partial" and status_raw == "passed":
+                            status_raw = "partial"
+                            verification_notes.append("视觉核验判定证明材料不完整或存疑")
                         if v_model not in models_chain:
                             models_chain.append(v_model)
                     except Exception as v_exc:
@@ -255,16 +675,60 @@ async def _inspect_single_item(
             else:
                 vision_note = f"已定位 {len(collected_media_ids)} 张内嵌扫描图（可在证据面板预览原图）"
 
+        # Post-hoc quote verification: confirm cited quotes / numbers actually exist in response_ast
+        qv = verify_worker_quotes(
+            compliance_status=status_raw,
+            verbatim_quotes=payload.verbatim_quotes,
+            evidence_excerpt=payload.evidence_excerpt,
+            matched_sections=matched_refs,
+            candidate_sections=candidates,
+            response_ast=response_ast,
+            requires_vision=item.requires_vision,
+            collected_media_ids=collected_media_ids,
+            vision_verified=vision_verified,
+            skip_empty_quote_penalty=(is_global_redline or is_template_format_item),
+        )
+        if qv.relocated_sections:
+            existing_sids = {m.section_id for m in matched_refs}
+            for rel_ref in qv.relocated_sections:
+                if rel_ref.section_id not in existing_sids:
+                    matched_refs.append(rel_ref)
+                    existing_sids.add(rel_ref.section_id)
+                # Also enforce deterministic fatal guard on newly relocated sections
+                for d in det_by_sec.get(rel_ref.section_id, []):
+                    if d.severity == "fatal" and d.rule_type in _FATAL_DET_RULE_TYPES:
+                        if status_raw == "passed":
+                            status_raw = "partial"
+                            fatal_guard_reasons.append(d.title)
+                            verification_notes.append(f"命中确定性红线（{d.title}），禁止判为已响应")
+        if qv.note:
+            verification_notes.append(qv.note)
+        if qv.should_downgrade and status_raw == "passed":
+            status_raw = "partial"
+
+        conclusion_txt = payload.conclusion
+        remediation_txt = payload.remediation
+        if qv.verified is False:
+            if "【原文引用未核实】" not in conclusion_txt:
+                conclusion_txt = f"【原文引用未核实】{conclusion_txt}".strip()
+            if not remediation_txt:
+                remediation_txt = "请人工核对响应文件原文，确认该条款的具体指标数值与实质响应内容。"
+        elif fatal_guard_reasons and not remediation_txt:
+            remediation_txt = f"请优先处理系统检测到的确定性红线：{fatal_guard_reasons[0]}。"
+
         elapsed_sec = time.perf_counter() - t_start
         item.run_status = "completed"
         item.compliance_status = status_raw  # type: ignore[assignment]
         item.matched_sections = matched_refs
-        item.evidence_excerpt = str(res_json.get("evidence_excerpt", "")).strip()
+        item.evidence_excerpt = payload.evidence_excerpt
+        item.verbatim_quotes = qv.verified_quotes if qv.verified_quotes else payload.verbatim_quotes
+        item.quote_verified = qv.verified
+        item.verification_note = "；".join(dict.fromkeys(verification_notes))[:220]
         item.media_ids = collected_media_ids
         item.vision_verified = vision_verified
         item.vision_note = vision_note
-        item.conclusion = str(res_json.get("conclusion", "")).strip()
-        item.remediation = str(res_json.get("remediation", "")).strip()
+        item.conclusion = conclusion_txt
+        item.remediation = remediation_txt
         item.checked_by_model = " + ".join(models_chain)
         item.duration_ms = int(elapsed_sec * 1000)
 
@@ -329,6 +793,18 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
         for it in target_items:
             it.run_status = "pending"
             it.compliance_status = "unchecked"
+            it.matched_sections = []
+            it.evidence_excerpt = ""
+            it.verbatim_quotes = []
+            it.quote_verified = None
+            it.verification_note = ""
+            it.media_ids = []
+            it.vision_verified = False
+            it.vision_note = ""
+            it.conclusion = ""
+            it.remediation = ""
+            it.checked_by_model = ""
+            it.duration_ms = 0
             upsert_checklist_item(project_id, it)
 
     scoring_plan = proj.scoring_plan
@@ -369,7 +845,7 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
     total_enabled = len(enabled_items) + len(enabled_scoring)
     already_done = (len(enabled_items) - len(target_items)) + (len(enabled_scoring) - len(target_scoring))
 
-    EVENT_BUS.mark_run_started(project_id)
+    EVENT_BUS.mark_run_started(project_id, base_completed=already_done)
     await EVENT_BUS.sync_and_broadcast_telemetry(
         project_id,
         stage="inspecting",
@@ -400,28 +876,57 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
             )
 
     async def _worker_wrapper(chk_item: ChecklistItem) -> None:
-        await _inspect_single_item(
-            project_id=project_id,
-            item=chk_item,
-            response_ast=response_ast,
-            retriever=retriever,
-            outline_brief=outline_brief,
-            det_by_sec=det_by_sec,
-        )
+        try:
+            await asyncio.wait_for(
+                _inspect_single_item(
+                    project_id=project_id,
+                    item=chk_item,
+                    response_ast=response_ast,
+                    retriever=retriever,
+                    outline_brief=outline_brief,
+                    det_by_sec=det_by_sec,
+                ),
+                timeout=WORKER_ITEM_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            chk_item.run_status = "failed"
+            chk_item.conclusion = f"检查执行超时（>{int(WORKER_ITEM_TIMEOUT_SEC)}s），请重试该项。"
+            chk_item.verification_note = "单项执行超时"
+            EVENT_BUS.record_item_finished(project_id, WORKER_ITEM_TIMEOUT_SEC)
+            upsert_checklist_item(project_id, chk_item)
+            await EVENT_BUS.emit(project_id, "item_updated", chk_item.model_dump())
         await _bump_progress()
 
     async def _scoring_wrapper(crit: ScoringCriterionItem) -> None:
-        await score_single_criterion(
-            project_id=project_id,
-            criterion=crit,
-            tender_ast=tender_ast,
-            response_ast=response_ast,
-            tender_retriever=tender_retriever,
-            response_retriever=retriever,
-            response_outline=outline_brief,
-            det_by_sec=det_by_sec,
-            target_lot=proj.target_lot or None,
-        )
+        try:
+            await asyncio.wait_for(
+                score_single_criterion(
+                    project_id=project_id,
+                    criterion=crit,
+                    tender_ast=tender_ast,
+                    response_ast=response_ast,
+                    tender_retriever=tender_retriever,
+                    response_retriever=retriever,
+                    response_outline=outline_brief,
+                    det_by_sec=det_by_sec,
+                    target_lot=proj.target_lot or None,
+                ),
+                timeout=WORKER_ITEM_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            crit.score_status = "failed"
+            crit.rationale = f"评分执行超时（>{int(WORKER_ITEM_TIMEOUT_SEC)}s），请复检该评分项。"
+            EVENT_BUS.record_item_finished(project_id, WORKER_ITEM_TIMEOUT_SEC)
+            updated_plan = update_scoring_criterion(project_id, crit)
+            if updated_plan:
+                await EVENT_BUS.emit(project_id, "scoring_plan_updated", updated_plan.model_dump())
+        except Exception as sc_exc:
+            crit.score_status = "failed"
+            crit.rationale = f"评分执行异常：{str(sc_exc)[:160]}"
+            EVENT_BUS.record_item_finished(project_id, 0.1)
+            updated_plan = update_scoring_criterion(project_id, crit)
+            if updated_plan:
+                await EVENT_BUS.emit(project_id, "scoring_plan_updated", updated_plan.model_dump())
         await _bump_progress()
 
     try:

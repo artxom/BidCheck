@@ -19,6 +19,7 @@ import pymupdf as fitz
 
 import backend.config as cfg
 from backend.db import now_iso
+from backend.exporters._scoring_view import current_scoring_summary
 from backend.parsers.indexer import parse_and_cache_document
 from backend.parsers.models import DocumentAST, MediaRef
 from backend.schemas import ProjectDetail
@@ -63,12 +64,20 @@ def _read_frontend_bundle(dist_dir: Path) -> tuple[str, str]:
 
 
 def _sanitize_project_dict(proj: ProjectDetail) -> dict[str, Any]:
-    """Serialize ProjectDetail while stripping local filesystem paths."""
+    """Serialize ProjectDetail while stripping local filesystem paths.
+
+    The embedded report's scoring summary is recomputed from the live scoring plan so the offline
+    snapshot's headline score always matches the criteria table it ships with.
+    """
     data = proj.model_dump()
     for doc_key in ("tender_doc", "response_doc", "scoring_doc"):
         doc_obj = data.get(doc_key)
         if isinstance(doc_obj, dict) and isinstance(doc_obj.get("metadata"), dict):
             doc_obj["metadata"].pop("source_path", None)
+    if isinstance(data.get("report"), dict) and proj.scoring_plan is not None and proj.scoring_plan.criteria:
+        live_ss = current_scoring_summary(proj)
+        if live_ss is not None:
+            data["report"]["scoring_summary"] = live_ss.model_dump()
     return data
 
 
@@ -293,11 +302,22 @@ def build_html_report(
     media_blobs: dict[str, str] = {}
 
     if response_ast is not None:
-        deterministic_findings = [d.model_dump() for d in response_ast.deterministic_findings]
+        # Prefer report's deterministic_findings when available so template_format_mismatch and
+        # lot-filtered findings stay identical across HTML, DOCX and XLSX exports.
+        source_findings = (
+            proj.report.deterministic_findings
+            if (proj.report and proj.report.deterministic_findings)
+            else response_ast.deterministic_findings
+        )
+        deterministic_findings = [d.model_dump() for d in source_findings]
         det_by_sec: dict[str, list[dict[str, Any]]] = {}
-        for d in response_ast.deterministic_findings:
+        for d in source_findings:
             det_by_sec.setdefault(d.section_id, []).append(d.model_dump())
-        xls_by_id = {x.attachment_id: x.model_dump() for x in response_ast.embedded_spreadsheets}
+        xls_by_id = {}
+        for x in response_ast.embedded_spreadsheets:
+            xd = x.model_dump()
+            xd.pop("source_key", None)
+            xls_by_id[x.attachment_id] = xd
 
         for sec in response_ast.sections:
             all_imgs = list(

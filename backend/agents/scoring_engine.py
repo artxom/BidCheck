@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
@@ -79,12 +80,55 @@ def _infer_dim_type(name: str, extra: str = "") -> Literal["technical", "commerc
     return "other"
 
 
+_RANGE_SEP_RE = r"[-~～—–至到]"
+
+
+def _norm_num_text(val: str) -> str:
+    """Normalize full-width digits / percent / range separators (e.g. '３０％', '０～５分') to ASCII forms."""
+    s = unicodedata.normalize("NFKC", val or "").strip()
+    return s.replace("〜", "~").replace("－", "-")
+
+
+def _infer_row_dim_type(
+    title: str, category: str = ""
+) -> Literal["technical", "commercial", "price", "poc", "other"]:
+    """Classify a rubric row: price/POC by the item title first, then the rubric author's explicit
+    category grouping (技术/商务), and only then fall back to keyword inference.
+
+    Prevents e.g. a '技术部分 > 类似业绩案例' item from leaking into 商务 because of the word 案例,
+    or a '价格及商务部分 > 企业资质' item from being treated as a price criterion.
+    """
+    t_low = (title or "").lower()
+    if any(k in t_low for k in POC_HINTS):
+        return "poc"
+    if any(k in t_low for k in PRICE_HINTS) and "技术" not in t_low:
+        return "price"
+    cat = (category or "").lower()
+    if cat:
+        if any(k in cat for k in POC_HINTS):
+            return "poc"
+        has_tech_cat = any(k in cat for k in ("技术", "建设方案", "方案", "服务"))
+        has_comm_cat = any(k in cat for k in ("商务", "资信", "信誉", "企业实力"))
+        if has_tech_cat and not has_comm_cat:
+            return "technical"
+        if has_comm_cat and not has_tech_cat:
+            return "commercial"
+        if cat.strip() in ("价格", "报价", "价格部分", "报价部分", "价格分", "报价分", "经济标"):
+            return "price"
+    title_dt = _infer_dim_type(title)
+    if title_dt != "other":
+        return title_dt
+    return _infer_dim_type(title, category)
+
+
 def _parse_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
     if isinstance(val, (int, float)):
         return float(val)
     if not isinstance(val, str):
         return None
-    s = val.strip()
+    s = _norm_num_text(val)
     if not s:
         return None
     m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", s)
@@ -104,31 +148,93 @@ def _parse_awarded_score(val: Any, max_score: float) -> float | None:
         return float(val)
     if not isinstance(val, str):
         return None
-    s = val.strip()
+    s = _norm_num_text(val)
     if not s:
         return None
     m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", s)
     if m_pct:
         return (float(m_pct.group(1)) / 100.0) * max_score
+    # "12/15" or "12 / 15分" -> awarded is the numerator
+    m_frac = re.search(r"(-?\d+(?:\.\d+)?)\s*分?\s*/\s*\d+(?:\.\d+)?", s)
+    if m_frac:
+        return float(m_frac.group(1))
+    # "满分15分，得12分" / "最终得分：12.5" -> prefer the number following 得/得分
+    m_got = re.search(r"得分?\s*[:：为]?\s*(-?\d+(?:\.\d+)?)", s)
+    if m_got:
+        return float(m_got.group(1))
     m_num = re.search(r"(-?\d+(?:\.\d+)?)", s)
     if m_num:
         return float(m_num.group(1))
     return None
 
 
-def _parse_score_number(text: str) -> float | None:
-    s = (text or "").strip()
-    if not s:
+def _is_tier_range(text: str) -> bool:
+    """True for a score-band cell with a non-zero lower bound such as '6.1-9' / '8~10分' (a tier, not a max)."""
+    s = _norm_num_text(text)
+    m = re.search(rf"(\d+(?:\.\d+)?)\s*分?\s*{_RANGE_SEP_RE}\s*(\d+(?:\.\d+)?)", s)
+    return bool(m) and float(m.group(1)) > 0
+
+
+def _parse_score_number(text: str, allow_zero_range: bool = False) -> float | None:
+    """Parse a rubric max-score cell.
+
+    Accepts '10', '10分', '１０分', '满分10分', '最高10分', '本项最多 5 分'; and when
+    `allow_zero_range` is set (table contains no tier bands), '0-10' / '0～10分' -> 10.
+    Rejects tier bands like '6.1-9' and pure percentages (handled as weights by the caller).
+    """
+    s = _norm_num_text(text)
+    if not s or "%" in s:
         return None
-    # Reject ranges like "6.1-9" unless explicitly labeled as max
-    if re.search(r"\d\s*[-~—至]\s*\d", s):
+    val: float | None = None
+    m_range = re.fullmatch(rf"(\d+(?:\.\d+)?)\s*分?\s*{_RANGE_SEP_RE}\s*(\d+(?:\.\d+)?)\s*分?", s)
+    if m_range:
+        lo, hi = float(m_range.group(1)), float(m_range.group(2))
+        if allow_zero_range and lo == 0 and hi > 0:
+            val = hi
+        else:
+            return None
+    elif re.search(rf"\d\s*分?\s*{_RANGE_SEP_RE}\s*\d", s):
         return None
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*分?", s)
-    if m:
-        val = float(m.group(1))
-        if 0 < val <= 200:
-            return val
+    else:
+        m = re.fullmatch(r"\(?\s*(\d+(?:\.\d+)?)\s*分?\s*\)?", s)
+        if m:
+            val = float(m.group(1))
+        else:
+            m_cap = re.fullmatch(
+                r"\(?\s*(?:本项)?(?:满分|最高|最多|共|计|合计)\s*(?:为|得)?\s*(\d+(?:\.\d+)?)\s*分?\s*\)?",
+                s,
+            )
+            if m_cap:
+                val = float(m_cap.group(1))
+    if val is not None and 0 < val <= 200:
+        return val
     return None
+
+
+_HEADING_TITLE_RE = re.compile(r"^(?:[一二三四五六七八九十]+[、.．]|[(（][一二三四五六七八九十]+[)）]|第[一二三四五六七八九十]+部分)")
+
+
+def _drop_category_summary_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove category subtotal rows (e.g. '商务部分 | 41分' followed by 5+30+6 child items) that
+    would otherwise be double counted as an extra criterion."""
+    if len(rows) < 3:
+        return rows
+    drop: set[int] = set()
+    for i, row in enumerate(rows):
+        if not row.get("_summary_like"):
+            continue
+        target = float(row["max_score"])
+        acc = 0.0
+        for j in range(i + 1, len(rows)):
+            if rows[j].get("_summary_like"):
+                break
+            acc += float(rows[j]["max_score"])
+            if abs(acc - target) <= 0.01 and j - i >= 2:
+                drop.add(i)
+                break
+            if acc > target + 0.01:
+                break
+    return [r for idx, r in enumerate(rows) if idx not in drop]
 
 
 def format_uploaded_scoring_excel(xls: EmbeddedSpreadsheet, max_chars: int = 24000) -> str:
@@ -157,10 +263,15 @@ def _extract_rows_from_table_grid(
     cat_col = -1
     rule_col = -1
 
+    # Prefer a max-points column (分值/满分/配分) over an evaluator fill-in "得分" column, which is usually blank.
+    earned_only_col = -1
     for idx, h in enumerate(hdrs):
-        if any(k in h for k in ("分值", "满分", "最高分", "分数", "得分", "配分")):
+        if any(k in h for k in ("分值", "满分", "最高分", "分数", "配分")):
             if score_col == -1:
                 score_col = idx
+        elif "得分" in h:
+            if earned_only_col == -1:
+                earned_only_col = idx
         elif "权重" in h or "占比" in h:
             if weight_col == -1:
                 weight_col = idx
@@ -177,8 +288,23 @@ def _extract_rows_from_table_grid(
             if cat_col == -1:
                 cat_col = idx
 
+    if score_col == -1 and earned_only_col >= 0:
+        score_col = earned_only_col
     if score_col == -1 and weight_col == -1:
         return []
+
+    data_rows = rows[header_row_idx + 1 :]
+    # Score-band tables (优 8-10 / 良 5-7.9 / 差 0-4.9) must not turn a '0-x' band into a criterion
+    table_has_tier_bands = score_col >= 0 and any(
+        _is_tier_range(r[score_col]) for r in data_rows if score_col < len(r)
+    )
+    # A "分值" column that actually holds percentages (and no separate 权重 column) is a weight column
+    if score_col >= 0 and weight_col == -1:
+        score_cells = [r[score_col].strip() for r in data_rows if score_col < len(r) and r[score_col].strip()]
+        pct_cells = [c for c in score_cells if "%" in _norm_num_text(c)]
+        if score_cells and len(pct_cells) * 2 > len(score_cells):
+            weight_col = score_col
+            score_col = -1
     if title_col == -1:
         reserved = {c for c in (score_col, weight_col, rule_col) if c >= 0}
         if cat_col >= 0 and cat_col not in reserved:
@@ -199,9 +325,12 @@ def _extract_rows_from_table_grid(
     extracted: list[dict[str, Any]] = []
     last_cat = ""
     last_cat_weight: float | None = None
-    for r in rows[header_row_idx + 1 :]:
+    for r in data_rows:
         row_joined = " ".join(c.strip() for c in r if c.strip())
         if not row_joined:
+            continue
+        # Skip repeated header rows (tables split across pages repeat their header row)
+        if [c.strip() for c in r] == hdrs:
             continue
         if any(tot in row_joined for tot in ("合计", "总计", "总分")):
             if re.match(r"^(合计|总计|总分)", r[0].strip()) or (
@@ -218,7 +347,7 @@ def _extract_rows_from_table_grid(
 
         explicit_score_val: float | None = None
         if 0 <= score_col < len(r):
-            explicit_score_val = _parse_score_number(r[score_col])
+            explicit_score_val = _parse_score_number(r[score_col], allow_zero_range=not table_has_tier_bands)
         weight_val: float | None = None
         if 0 <= weight_col < len(r):
             weight_val = _parse_float(r[weight_col])
@@ -243,6 +372,13 @@ def _extract_rows_from_table_grid(
             continue
 
         rule_val = r[rule_col].strip() if (0 <= rule_col < len(r)) else ""
+        explicit_rule = bool(rule_val) and rule_val not in (raw_cat_val, raw_title_val)
+        # Category subtotal rows: no own rule text and the title is just the category / a heading
+        summary_like = not explicit_rule and (
+            (bool(raw_cat_val) and (not raw_title_val or raw_title_val == raw_cat_val))
+            or bool(_HEADING_TITLE_RE.match(title_val))
+            or bool(re.search(r"(部分|评价|评分|评审)$", re.sub(r"[（(][^)）]*[)）]\s*$", "", title_val).strip()))
+        )
         if not rule_val:
             other_cells = [
                 c.strip()
@@ -258,11 +394,67 @@ def _extract_rows_from_table_grid(
                 "max_score": score_val,
                 "has_explicit_score": explicit_score_val is not None,
                 "weight": weight_val,
-                "scoring_rules": rule_val[:800],
+                "scoring_rules": rule_val[:1200],
                 "tender_source": source_label,
+                "_summary_like": summary_like,
             }
         )
+    extracted = _drop_category_summary_rows(extracted)
+    for row in extracted:
+        row.pop("_summary_like", None)
     return extracted
+
+
+def _dedupe_scoring_row_groups(
+    groups: list[tuple[str, list[dict[str, Any]]]],
+    target_lot: str | None,
+) -> list[dict[str, Any]]:
+    """Merge per-table rubric rows without double counting.
+
+    1. Multi-lot tenders often repeat an identical rubric table per lot (A/B/C/D标段). Without a locked
+       target lot every copy used to be summed (e.g. 400 instead of 100 points); now only the first lot's
+       table (plus lot-agnostic tables) is kept. With a target lot, other-lot tables are dropped.
+    2. The same rubric pasted both as a Word table and as an embedded Excel (or repeated in an appendix)
+       is kept once: a table whose (title, max_score) set is contained in an already kept table is skipped.
+    """
+    groups = [(lot, rows) for lot, rows in groups if rows]
+    if not groups:
+        return []
+    lot_codes = list(dict.fromkeys(lot for lot, _ in groups if lot))
+    tgt = (target_lot or "").strip().upper()
+    if tgt:
+        kept_lot_groups = [(lot, rows) for lot, rows in groups if not lot or lot == tgt]
+        if kept_lot_groups:
+            groups = kept_lot_groups
+    elif len(lot_codes) >= 2:
+        first_lot = lot_codes[0]
+        groups = [(lot, rows) for lot, rows in groups if not lot or lot == first_lot]
+
+    def _sig(rows: list[dict[str, Any]]) -> set[tuple[str, float]]:
+        return {
+            (re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(r.get("title", "")))), round(float(r["max_score"]), 2))
+            for r in rows
+        }
+
+    kept: list[tuple[str, list[dict[str, Any]], set[tuple[str, float]]]] = []
+    for lot, rows in groups:
+        sig = _sig(rows)
+        if any(sig <= k_sig and (lot == k_lot or not lot or not k_lot) for k_lot, _, k_sig in kept):
+            continue
+        # A larger table that fully contains a previously kept smaller copy replaces it
+        kept = [
+            (k_lot, k_rows, k_sig)
+            for k_lot, k_rows, k_sig in kept
+            if not (k_sig < sig and (lot == k_lot or not lot or not k_lot))
+        ]
+        kept.append((lot, rows, sig))
+
+    out: list[dict[str, Any]] = []
+    for lot, rows, _ in kept:
+        for r in rows:
+            r["lot_code"] = lot
+            out.append(r)
+    return out
 
 
 def extract_tender_scoring_candidates(
@@ -279,8 +471,14 @@ def extract_tender_scoring_candidates(
                 other_lot_prefixes.add(f"标段{m.group(1).upper()}")
 
     chunks: list[str] = []
-    det_rows: list[dict[str, Any]] = []
+    det_groups: list[tuple[str, list[dict[str, Any]]]] = []  # (lot_code, rows) per source table/sheet
     xls_by_id = {x.attachment_id: x for x in tender_ast.embedded_spreadsheets}
+
+    def _lot_code_of(text: str) -> str:
+        m_lot = re.search(r"(?:^|[^A-Za-z0-9])([A-Z0-9])\s*标段|标段\s*([A-Z0-9])(?![A-Za-z0-9])", text or "")
+        if not m_lot:
+            return ""
+        return (m_lot.group(1) or m_lot.group(2) or "").upper()
 
     for sec in tender_ast.sections:
         if other_lot_prefixes and any(op in sec.breadcrumb for op in other_lot_prefixes):
@@ -343,7 +541,7 @@ def extract_tender_scoring_candidates(
                 t_eff_hdrs, tbl.rows, t_h_idx, f"{sec.title[:22]} ({sec.page_label})"
             )
             if rows_found:
-                det_rows.extend(rows_found)
+                det_groups.append((_lot_code_of(sec.breadcrumb), rows_found))
         for xid in sec.embedded_spreadsheets:
             if not sec_matches and xid not in matched_xls_ids:
                 continue
@@ -359,8 +557,12 @@ def extract_tender_scoring_candidates(
                         sh.headers, sh.rows, sh.header_row_idx, f"{xobj.filename}/{sh.sheet_name}"
                     )
                     if rows_found:
-                        det_rows.extend(rows_found)
+                        det_groups.append(
+                            (_lot_code_of(f"{sec.breadcrumb} {xobj.filename} {sh.sheet_name}"), rows_found)
+                        )
         chunks.append("\n".join(sec_lines))
+
+    det_rows = _dedupe_scoring_row_groups(det_groups, target_lot)
 
     formatted = "\n".join(chunks)[:26000]
     has_explicit = bool(det_rows) or bool(
@@ -390,13 +592,7 @@ def _build_plan_from_det_rows(
         "other": [],
     }
     for row in det_rows:
-        dtype = _infer_dim_type(row["title"], row.get("category", ""))
-        # If category explicitly indicates technical/construction plan and item isn't price/poc
-        cat_low = (row.get("category") or "").lower()
-        if dtype == "other" and any(k in cat_low for k in ("技术", "建设方案", "方案")):
-            dtype = "technical"
-        elif dtype == "other" and any(k in cat_low for k in ("商务", "资信")):
-            dtype = "commercial"
+        dtype = _infer_row_dim_type(row["title"], row.get("category", ""))
         dim_buckets[dtype].append(row)
 
     dimensions: list[OverallScoringDimension] = []
@@ -888,15 +1084,19 @@ def _normalize_llm_scoring_plan(
         did = str(item.get("dimension_id") or "").strip()
         if did not in dim_by_id:
             did = tech_dim.dim_id if tech_dim else dimensions[0].dim_id
+        # Keep criterion dim_type / table_type consistent with the dimension it is attached to
+        t_dtype = dim_by_id[did].dim_type if did in dim_by_id else "technical"
+        if t_dtype not in ("technical", "commercial", "price", "poc", "other"):
+            t_dtype = "technical"
         kws = [str(k).strip() for k in (item.get("search_keywords") or []) if str(k).strip()][:8]
         title = str(item.get("title")).strip()[:50]
         criteria.append(
             ScoringCriterionItem(
                 criterion_id=f"SC-T{t_counter:02d}",
                 order_index=len(criteria),
-                table_type="technical",
+                table_type="technical" if t_dtype == "technical" or dim_by_id[did].linked_table == "technical" else "overall",
                 dimension_id=did,
-                dim_type="technical",
+                dim_type=t_dtype,  # type: ignore[arg-type]
                 category=str(item.get("category") or "技术方案").strip()[:24],
                 title=title,
                 max_score=round(mx, 2),
@@ -904,7 +1104,7 @@ def _normalize_llm_scoring_plan(
                 tender_source=str(item.get("tender_source") or source_note).strip()[:60],
                 search_keywords=kws or [title],
                 requires_vision=bool(item.get("requires_vision", False)),
-                evaluable_from_bid=True,
+                evaluable_from_bid=t_dtype not in ("price", "poc"),
             )
         )
 
@@ -1358,11 +1558,22 @@ async def build_scoring_plan(
         extract_tender_scoring_candidates, tender_ast, target_lot
     )
 
+    det_is_direct_points = bool(det_rows) and all(
+        r.get("has_explicit_score") and not (r.get("weight") is not None and 0 < float(r["weight"]) < 1.0)
+        for r in det_rows
+    )
     if has_explicit and det_rows:
+        picked_lot = next((r.get("lot_code") for r in det_rows if r.get("lot_code")), "")
+        if target_lot:
+            lot_note = f"{target_lot}标段"
+        elif picked_lot:
+            lot_note = f"未锁定标段，暂按{picked_lot}标段评分表"
+        else:
+            lot_note = "全标段"
         fallback_plan = _build_plan_from_det_rows(
             det_rows,
             "tender_extracted",
-            f"从招标文件提取评分标准（{target_lot + '标段' if target_lot else '全标段'}）",
+            f"从招标文件提取评分标准（{lot_note}）",
         )
     else:
         fallback_plan = _build_industry_convention_plan(tender_ast)
@@ -1408,6 +1619,17 @@ async def build_scoring_plan(
         )
         normalized = _normalize_llm_scoring_plan(raw_json)
         if normalized is not None:
+            # Deterministic guard: a complete explicit direct-points rubric (totalling ~100) is authoritative for
+            # point totals. If the LLM re-plan disagrees on the total (e.g. summed every lot's table, dropped or
+            # invented items), keep the deterministic extraction instead of a mis-scaled plan. Rubrics split into
+            # separately weighted raw tables (e.g. 技术100 + 商务100 with weights in prose) are left to the LLM.
+            if (
+                det_is_direct_points
+                and fallback_plan.source == "tender_extracted"
+                and 95.0 <= fallback_plan.total_max_score <= 105.0
+                and abs(normalized.total_max_score - fallback_plan.total_max_score) > 0.5
+            ):
+                return fallback_plan
             return normalized
     except Exception:
         pass
@@ -1471,9 +1693,20 @@ _TENDER_SYNONYM_MAP: tuple[tuple[tuple[str, ...], list[str]], ...] = (
 def _build_tender_search_terms(criterion: ScoringCriterionItem) -> tuple[str, list[str]]:
     """Build targeted tender requirement query & keywords without echoing Chapter 2 scoring rubric text."""
     blob = f"{criterion.category} {criterion.title}".lower()
+    is_non_func = "非功能" in blob
     expanded_kws: list[str] = list(criterion.search_keywords)
     for triggers, syns in _TENDER_SYNONYM_MAP:
-        if any(t in blob for t in triggers):
+        # Guard against "功能需求" matching as a substring of "非功能需求"
+        matched = False
+        for t in triggers:
+            if t == "功能需求" and is_non_func:
+                if re.search(r"(?<!非)功能需求", blob):
+                    matched = True
+                    break
+            elif t in blob:
+                matched = True
+                break
+        if matched:
             for s in syns:
                 if s not in expanded_kws:
                     expanded_kws.append(s)
@@ -1485,6 +1718,181 @@ def _build_tender_search_terms(criterion: ScoringCriterionItem) -> tuple[str, li
     return query, expanded_kws[:10]
 
 
+_CERT_ENTITY_RULES: tuple[tuple[re.Pattern[str], list[str]], ...] = (
+    (re.compile(r"cmmi", re.I), ["CMMI", "CMMI5", "CMMI4", "CMMI3"]),
+    (re.compile(r"iso\s*900[01]", re.I), ["ISO9001", "IS09001", "ISO9000", "质量管理体系"]),
+    (re.compile(r"iso\s*20000", re.I), ["ISO20000", "IS020000", "信息技术服务管理体系"]),
+    (re.compile(r"iso\s*2700[01]", re.I), ["ISO27001", "IS027001", "ISO27000", "信息安全管理体系"]),
+    (re.compile(r"iso\s*14001", re.I), ["ISO14001", "环境管理体系"]),
+    (re.compile(r"iso\s*45001", re.I), ["ISO45001", "职业健康安全管理体系"]),
+    (re.compile(r"iso\s*22301", re.I), ["ISO22301", "业务连续性管理体系"]),
+    (re.compile(r"\bitss\b", re.I), ["ITSS", "运行维护标准"]),
+    (re.compile(r"等保|等级保护"), ["等保", "等级保护"]),
+    (re.compile(r"高新技术企业"), ["高新技术企业"]),
+    (re.compile(r"软著|软件著作权"), ["软件著作权", "软著"]),
+    (re.compile(r"\bpmp\b", re.I), ["PMP", "项目管理专业"]),
+)
+
+_QUOTED_REF_RE = re.compile(r"《([^《》]{2,26})》")
+
+
+def _extract_required_proof_groups(scoring_rules: str) -> list[list[str]]:
+    """Extract distinct concrete proof entities (certifications, quoted form names) named in scoring_rules."""
+    rules = unicodedata.normalize("NFKC", scoring_rules or "")
+    if not rules:
+        return []
+    groups: list[list[str]] = []
+    seen_primary: set[str] = set()
+    for pat, aliases in _CERT_ENTITY_RULES:
+        if pat.search(rules):
+            key = aliases[0].lower()
+            if key not in seen_primary:
+                seen_primary.add(key)
+                groups.append(aliases)
+    for m in _QUOTED_REF_RE.finditer(rules):
+        name = m.group(1).strip()
+        if name and name.lower() not in seen_primary:
+            seen_primary.add(name.lower())
+            groups.append([name])
+    return groups
+
+
+def _build_response_search_terms(criterion: ScoringCriterionItem) -> tuple[str, list[str], list[list[str]]]:
+    """Build response-focused query, keywords, and required proof-entity groups from a scoring criterion."""
+    proof_groups = _extract_required_proof_groups(criterion.scoring_rules)
+    clean_title = re.sub(r"(响应情况|评价|评分|情况)$", "", criterion.title).strip() or criterion.title
+    kws: list[str] = []
+    for k in [clean_title, *criterion.search_keywords]:
+        if k and k not in kws:
+            kws.append(k)
+    for grp in proof_groups:
+        if grp[0] not in kws:
+            kws.append(grp[0])
+    # Add response-safe synonyms (avoid tender-chapter-only headings like "项目建设方案" on 增值服务)
+    blob = f"{criterion.category} {criterion.title}".lower()
+    is_non_func = "非功能" in blob
+    if not is_non_func and any(t in blob for t in ("功能需求", "业务功能")):
+        for s in ("功能需求满足情况表", "功能需求"):
+            if s not in kws:
+                kws.append(s)
+    elif is_non_func:
+        for s in ("非功能需求满足情况表", "非功能需求"):
+            if s not in kws:
+                kws.append(s)
+    elif "增值" in blob:
+        for s in ("增值服务", "额外功能承诺", "承诺函"):
+            if s not in kws:
+                kws.append(s)
+    elif any(t in blob for t in ("报价", "价格")):
+        for s in ("报价表", "开标一览表", "投标报价"):
+            if s not in kws:
+                kws.append(s)
+    elif any(t in blob for t in ("案例", "业绩")):
+        for s in ("类似案例", "业绩证明", "合同"):
+            if s not in kws:
+                kws.append(s)
+    elif any(t in blob for t in ("实施团队", "人员")):
+        for s in ("拟投入人员", "项目实施团队", "项目经理"):
+            if s not in kws:
+                kws.append(s)
+    elif any(t in blob for t in ("售后", "维保")):
+        for s in ("售后服务", "维保服务", "响应时间"):
+            if s not in kws:
+                kws.append(s)
+    query = f"{criterion.category} {criterion.title} {' '.join(kws[:6])} {criterion.scoring_rules[:180]}"
+    return query, kws[:12], proof_groups
+
+
+def _retrieve_response_evidence(
+    criterion: ScoringCriterionItem,
+    response_ast: DocumentAST,
+    response_retriever: SectionRetriever,
+    base_top_k: int = 6,
+    max_hits: int = 8,
+) -> list[SectionNode]:
+    """Retrieve response sections for a criterion and ensure every explicit proof entity
+    (e.g. CMMI alongside multiple ISO certs) present in the bid is represented."""
+    resp_query, resp_kws, proof_groups = _build_response_search_terms(criterion)
+    hits = list(response_retriever.search(resp_query, keywords=resp_kws, top_k=base_top_k))
+    if not proof_groups:
+        return hits
+
+    xls_by_id = {x.attachment_id: x for x in response_ast.embedded_spreadsheets}
+
+    def _sec_text_lower(sec: SectionNode) -> str:
+        parts = [sec.breadcrumb, " ".join(sec.paragraphs[:8])]
+        for tb in sec.tables[:4]:
+            parts.append(tb.markdown[:3000])
+        for xid in sec.embedded_spreadsheets[:2]:
+            xobj = xls_by_id.get(xid)
+            if xobj:
+                for sh in xobj.sheets[:2]:
+                    parts.append(sh.markdown[:2000])
+        return " ".join(parts).lower()
+
+    hit_ids = {s.section_id for s in hits}
+    covered_texts = [_sec_text_lower(s) for s in hits]
+    extra_hits: list[SectionNode] = []
+
+    for grp in proof_groups:
+        aliases_low = [a.lower() for a in grp]
+        if any(any(a in txt for a in aliases_low) for txt in covered_texts):
+            continue
+        # First check exact breadcrumb / title match (fast & high precision for certificate subsections)
+        best: SectionNode | None = None
+        for sec in response_ast.sections:
+            if sec.section_id in hit_ids:
+                continue
+            bc_low = sec.breadcrumb.lower()
+            if any(a in bc_low for a in aliases_low):
+                best = sec
+                break
+        if best is None:
+            sub_hits = response_retriever.search(" ".join(grp[:3]), keywords=grp, top_k=2)
+            for sh in sub_hits:
+                if sh.section_id not in hit_ids and any(a in _sec_text_lower(sh) for a in aliases_low):
+                    best = sh
+                    break
+        if best is not None:
+            hit_ids.add(best.section_id)
+            covered_texts.append(_sec_text_lower(best))
+            extra_hits.append(best)
+
+    if not extra_hits:
+        return hits
+    # Keep top initial hits plus every targeted proof hit within max_hits
+    keep_base = max(2, max_hits - len(extra_hits))
+    return (hits[:keep_base] + extra_hits)[:max_hits]
+
+
+def _collect_media_round_robin(sections: list[SectionNode], limit: int = 12) -> list[str]:
+    """Collect image IDs round-robin across sections so every matched proof section is represented
+    in the vision worker's image budget instead of 3 pages from the first section only."""
+    per_sec: list[list[str]] = []
+    for s_obj in sections:
+        imgs = list(dict.fromkeys(s_obj.media_ids + [m for tb in s_obj.tables for m in tb.media_ids]))
+        if imgs:
+            per_sec.append(imgs)
+    out: list[str] = []
+    seen: set[str] = set()
+    idx = 0
+    while len(out) < limit and per_sec:
+        progressed = False
+        for imgs in per_sec:
+            if idx < len(imgs):
+                mid = imgs[idx]
+                progressed = True
+                if mid not in seen:
+                    seen.add(mid)
+                    out.append(mid)
+                    if len(out) >= limit:
+                        break
+        if not progressed:
+            break
+        idx += 1
+    return out
+
+
 def _get_tender_scoring_section_ids(tender_ast: DocumentAST) -> set[str]:
     """Identify pure scoring-rubric sections (e.g. 第二章 评标方法) so requirement chapters rank above them."""
     scoring_ids: set[str] = set()
@@ -1492,6 +1900,31 @@ def _get_tender_scoring_section_ids(tender_ast: DocumentAST) -> set[str]:
         if any(h in sec.breadcrumb for h in ("评标方法", "评标办法", "评定方法", "评分标准", "评分细则")):
             scoring_ids.add(sec.section_id)
     return scoring_ids
+
+
+def _normalize_section_ids(raw: Any) -> list[str]:
+    """Robustly extract section ids from LLM output: accepts ['sec_0012'], 'sec_0012, sec_0013',
+    ['[sec_0012] 第三章 | P10'], [{'section_id': 'sec_0012'}], and de-duplicates preserving order."""
+    items: list[Any]
+    if raw is None:
+        return []
+    if isinstance(raw, (str, dict)):
+        items = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return []
+    out: list[str] = []
+    for it in items:
+        if isinstance(it, dict):
+            it = it.get("section_id") or it.get("id") or ""
+        if not isinstance(it, str):
+            continue
+        cands = [it.strip()] + [m.group(0) for m in re.finditer(r"sec_[0-9A-Za-z_]+", it)]
+        for cand in cands:
+            if cand and cand not in out:
+                out.append(cand)
+    return out
 
 
 async def score_single_criterion(
@@ -1528,8 +1961,7 @@ async def score_single_criterion(
             boost_markers=boost_markers,
         )
 
-        resp_query = f"{criterion.category} {criterion.title} {criterion.scoring_rules[:180]}"
-        response_hits = response_retriever.search(resp_query, keywords=tender_kws, top_k=6)
+        response_hits = _retrieve_response_evidence(criterion, response_ast, response_retriever)
 
         tender_ctx = _format_sections_for_scoring(tender_hits, tender_ast, max_chars=5500)
         response_ctx = _format_sections_for_scoring(response_hits, response_ast, det_by_sec=det_by_sec, max_chars=9500)
@@ -1587,13 +2019,18 @@ async def score_single_criterion(
                 raw_status = "not_evaluable"
             elif raw_status == "scored" and awarded is None:
                 awarded = 0.0
+            # Price / POC cannot be definitively scored from the bid alone (baseline price & live demo are
+            # unknown): a positive LLM score is a simulation, so keep it out of the strictly-evaluated subtotal.
+            if not criterion.evaluable_from_bid and raw_status == "scored" and (awarded or 0) > 0:
+                raw_status = "estimated"
 
-            raw_sids = res_json.get("matched_section_ids") or []
+            raw_sids = _normalize_section_ids(res_json.get("matched_section_ids"))
             matched_refs: list[MatchedSectionRef] = []
-            collected_media_ids: list[str] = []
+            matched_secs: list[SectionNode] = []
             for sid in raw_sids:
-                if isinstance(sid, str) and sid in sec_by_id:
+                if sid in sec_by_id and all(m.section_id != sid for m in matched_refs):
                     s_obj = sec_by_id[sid]
+                    matched_secs.append(s_obj)
                     matched_refs.append(
                         MatchedSectionRef(
                             section_id=s_obj.section_id,
@@ -1601,9 +2038,6 @@ async def score_single_criterion(
                             page_label=s_obj.page_label,
                         )
                     )
-                    collected_media_ids.extend(s_obj.media_ids)
-                    for tb in s_obj.tables:
-                        collected_media_ids.extend(tb.media_ids)
 
             if not matched_refs and response_hits and (awarded or 0) > 0:
                 top_r = response_hits[0]
@@ -1614,12 +2048,9 @@ async def score_single_criterion(
                         page_label=top_r.page_label,
                     )
                 )
-                for c_sec in response_hits[:3]:
-                    collected_media_ids.extend(c_sec.media_ids)
-                    for tb in c_sec.tables:
-                        collected_media_ids.extend(tb.media_ids)
-
-            collected_media_ids = list(dict.fromkeys(collected_media_ids))[:12]
+                collected_media_ids = _collect_media_round_robin(response_hits[:4], limit=12)
+            else:
+                collected_media_ids = _collect_media_round_robin(matched_secs, limit=12)
             score_tier = str(res_json.get("score_tier") or "").strip()[:24]
             tender_ev = str(res_json.get("tender_evidence") or "").strip()[:240]
             resp_ev = str(res_json.get("response_evidence") or "").strip()[:320]
@@ -1674,11 +2105,7 @@ async def score_single_criterion(
         models_chain = [used_model]
         if criterion.requires_vision and (awarded or 0) > 0:
             if not collected_media_ids:
-                for c_sec in response_hits[:4]:
-                    collected_media_ids.extend(c_sec.media_ids)
-                    for tb in c_sec.tables:
-                        collected_media_ids.extend(tb.media_ids)
-                collected_media_ids = list(dict.fromkeys(collected_media_ids))[:12]
+                collected_media_ids = _collect_media_round_robin(response_hits[:4], limit=12)
 
             if not collected_media_ids:
                 vision_note = "该评分项需图片证明，但未检测到内嵌扫描件，已下调得分。"
@@ -1758,6 +2185,11 @@ async def score_single_criterion(
         return criterion
 
 
+def _clamped(c: ScoringCriterionItem) -> float:
+    """Per-criterion clamp to [0, max_score] so one over-max item cannot mask another item's loss."""
+    return max(0.0, min(float(c.max_score), float(c.awarded_score or 0.0)))
+
+
 def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
     """Deterministically compute Technical score, Weighted Overall Dimension scores, and Final Score."""
     dim_summaries: list[ScoringDimensionSummary] = []
@@ -1793,7 +2225,7 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
             for c in children
         )
 
-        raw_scored = round(sum(float(c.awarded_score or 0.0) for c in scored_children), 2)
+        raw_scored = round(sum(_clamped(c) for c in scored_children), 2)
         if raw_max > 0:
             raw_scored = min(raw_max, raw_scored)
 
@@ -1803,7 +2235,12 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
 
         dim_status: Literal["scored", "estimated", "partial", "not_evaluable"]
         dim_note = ""
-        if all_not_eval:
+        if not children:
+            # Every criterion of this dimension was skipped (or none exists): never report it as "scored"
+            dim_status = "not_evaluable"
+            dim_note = "已跳过"
+            estimated_dims.append(dim.name)
+        elif all_not_eval:
             dim_status = "not_evaluable"
             dim_note = "待现场/开标评定"
             estimated_dims.append(dim.name)
@@ -1846,7 +2283,7 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
 
         # Strictly evaluated subtotal (excluding estimated / not_evaluable items)
         strict_raw_max = sum(c.max_score for c in only_strict_scored)
-        strict_raw_scored = sum(float(c.awarded_score or 0.0) for c in only_strict_scored)
+        strict_raw_scored = sum(_clamped(c) for c in only_strict_scored)
         if raw_max > 0 and strict_raw_max > 0:
             evaluated_max_score += (strict_raw_max / raw_max) * w_max
             evaluated_score += (strict_raw_scored / raw_max) * w_max
@@ -1874,12 +2311,13 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
     for c in enabled_criteria:
         if c.awarded_score is None or c.score_status == "not_evaluable":
             continue
-        loss = round(c.max_score - float(c.awarded_score), 1)
+        awarded_c = _clamped(c)
+        loss = round(c.max_score - awarded_c, 1)
         if loss >= 0.5:
             deductions.append(
                 (
                     loss,
-                    f"{c.title}（{c.awarded_score:g}/{c.max_score:g}分，扣 {loss:g} 分）：{c.rationale[:80]}",
+                    f"{c.title}（{awarded_c:g}/{c.max_score:g}分，扣 {loss:g} 分）：{c.rationale[:80]}",
                 )
             )
     deductions.sort(key=lambda x: x[0], reverse=True)
