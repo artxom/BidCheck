@@ -274,11 +274,15 @@ class ScoringSummary(BaseModel):
     technical_weighted_max: float = 0.0
     evaluated_score: float = 0.0
     evaluated_max_score: float = 0.0
+    evaluated_rate_pct: float = 0.0
     dimension_summaries: list[ScoringDimensionSummary] = Field(default_factory=list)
     estimated_dimensions: list[str] = Field(default_factory=list)
     top_deductions: list[str] = Field(default_factory=list)
     total_criteria: int = 0
     scored_criteria: int = 0
+    failed_criteria: int = 0
+    failed_weighted_max: float = 0.0
+    is_complete: bool = True
 
 
 class InspectionReport(BaseModel):

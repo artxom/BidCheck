@@ -18,6 +18,16 @@ NON_CHAT_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+REASONING_MODEL_RE = re.compile(
+    r"(deepseek-(?:reasoner|r1|v4|flash)|qwq|qvq|\bo1\b|\bo3(?:-mini)?\b|\bo4-mini\b|thinking|reasoner)",
+    re.IGNORECASE,
+)
+
+
+def is_reasoning_model(model_id: str) -> bool:
+    """Return True if model_id is a chain-of-thought reasoning model with higher CoT output tokens & latency."""
+    return bool(REASONING_MODEL_RE.search((model_id or "").strip()))
+
 # Reference CNY prices per 1M tokens (input, output). Specific patterns must precede general ones.
 MODEL_PRICING_RULES: list[tuple[re.Pattern[str], float, float]] = [
     (re.compile(r"qwen-vl-max", re.I), 3.0, 9.0),

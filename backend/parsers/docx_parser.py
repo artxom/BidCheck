@@ -828,6 +828,48 @@ def _in_mc_fallback(node: etree._Element, stop: etree._Element) -> bool:
     return False
 
 
+def _skip_blip_inside_drawing(blip: etree._Element, drawing: etree._Element) -> bool:
+    """Return True if blip is a fallback, HDPhoto/SVG layer duplicate, or owned by a nested w:drawing."""
+    anc = blip.getparent()
+    while anc is not None and anc is not drawing:
+        tag = anc.tag
+        if tag in (f"{{{MC_NS}}}Fallback", f"{{{W_NS}}}drawing"):
+            return True
+        if isinstance(tag, str):
+            local = tag.rsplit("}", 1)[-1]
+            if local in ("imgLayer", "extLst", "blip"):
+                return True
+        anc = anc.getparent()
+    return False
+
+
+def _extent_for_blip(blip: etree._Element, drawing: etree._Element) -> tuple[int, int]:
+    """Resolve pixel (width, height) for a specific blip, preferring its owning shape/pic container."""
+    anc = blip.getparent()
+    extent: etree._Element | None = None
+    while anc is not None and anc is not drawing:
+        tag = anc.tag
+        if isinstance(tag, str) and tag.rsplit("}", 1)[-1] in ("pic", "wsp"):
+            extent = anc.find(f".//{{{A_NS}}}ext")
+            if extent is not None:
+                break
+        anc = anc.getparent()
+    if extent is None:
+        extent = drawing.find(f".//{{{WP_NS}}}extent")
+    if extent is None:
+        extent = drawing.find(f".//{{{A_NS}}}ext")
+    if extent is None:
+        return 0, 0
+    try:
+        cx = int(extent.get("cx", "0"))
+        cy = int(extent.get("cy", "0"))
+        w = max(1, cx // EMU_PER_PX) if cx > 0 else 0
+        h = max(1, cy // EMU_PER_PX) if cy > 0 else 0
+        return w, h
+    except ValueError:
+        return 0, 0
+
+
 def _extract_drawings_from_element(
     el: etree._Element,
     rels_map: dict[str, str],
@@ -841,43 +883,31 @@ def _extract_drawings_from_element(
     for drawing in el.findall(f".//{{{W_NS}}}drawing"):
         if _in_mc_fallback(drawing, el):
             continue
-        # Primary image blip (do NOT pick a14:imgLayer hdphoto duplicates)
-        blip = drawing.find(f".//{{{A_NS}}}blip")
-        if blip is None:
-            continue
-        rid = blip.get(R_EMBED, "")
-        if not rid or rid not in rels_map:
-            continue
-        zip_target = rels_map[rid]
-        ext = os.path.splitext(zip_target)[1].lower() or ".png"
+        # Iterate all primary image blips (supports grouped shapes while skipping mc:Fallback / a14:imgLayer duplicates)
+        for blip in drawing.findall(f".//{{{A_NS}}}blip"):
+            if _skip_blip_inside_drawing(blip, drawing):
+                continue
+            rid = blip.get(R_EMBED, "")
+            if not rid or rid not in rels_map:
+                continue
+            zip_target = rels_map[rid]
+            ext = os.path.splitext(zip_target)[1].lower() or ".png"
+            width_px, height_px = _extent_for_blip(blip, drawing)
 
-        width_px, height_px = 0, 0
-        extent = drawing.find(f".//{{{WP_NS}}}extent")
-        if extent is None:
-            extent = drawing.find(f".//{{{A_NS}}}ext")
-        if extent is not None:
-            try:
-                cx = int(extent.get("cx", "0"))
-                cy = int(extent.get("cy", "0"))
-                width_px = max(1, cx // EMU_PER_PX) if cx > 0 else 0
-                height_px = max(1, cy // EMU_PER_PX) if cy > 0 else 0
-            except ValueError:
-                pass
-
-        media_counter[0] += 1
-        mid = f"img_{media_counter[0]:04d}"
-        media_index[mid] = MediaRef(
-            media_id=mid,
-            rel_id=rid,
-            source_key=zip_target,
-            ext=ext,
-            width_px=width_px,
-            height_px=height_px,
-            section_id=section_id,
-            breadcrumb=breadcrumb,
-            context_text=context_text[:120],
-        )
-        found_ids.append(mid)
+            media_counter[0] += 1
+            mid = f"img_{media_counter[0]:04d}"
+            media_index[mid] = MediaRef(
+                media_id=mid,
+                rel_id=rid,
+                source_key=zip_target,
+                ext=ext,
+                width_px=width_px,
+                height_px=height_px,
+                section_id=section_id,
+                breadcrumb=breadcrumb,
+                context_text=context_text[:120],
+            )
+            found_ids.append(mid)
 
     # Legacy VML pictures (w:pict/v:imagedata, common in WPS / older Word files). Skip OLE object previews
     # (w:object icons) and mc:Fallback duplicates of DrawingML content.

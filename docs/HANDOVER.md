@@ -60,23 +60,23 @@
 | `launcher.py` | 单窗口独立桌面启动器：Windows 无控制台流重定向、SSL `certifi` 兜底、`runtime.json` 单实例复用与 Win32 置顶聚焦、隔离 `--user-data-dir` Edge/Chrome `--app=` 单一主应用窗（彻底移除独立 tkinter 后台窗口）结合 `/api/lifecycle/stream` SSE 存活监听实现关窗自动退出、CI `--self-test` |
 | `backend/main.py` | FastAPI 生命周期初始化（`APP_VERSION` / `/api/health` 含 `configured` 状态）、单窗口桌面客户端存活 SSE（`/api/lifecycle/stream` & `/api/lifecycle/closing`）、CORS、挂载四大 API 路由及托管 `frontend/dist` 单页应用 |
 | `backend/config.py` | `resolve_runtime_paths` 源码/PyInstaller `_MEIPASS`/安装版 `.installed` 多模式路径解析、8 家主流模型供应商预设、参考单价目录（`MODEL_PRICING_RULES`）、视觉能力推断（`infer_vision_capability`）与四角色定义 |
-| `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`SetupStatus`、`ChecklistItem`（含强制条款标记与原文引用核实字段）、`ScoringDocSummary`、`OverallScoringDimension`、`ScoringCriterionItem`、`ScoringPlan`、`ScoringSummary`、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`）与防否定倒挂的枚举归一化 / LLM 载荷校验器 |
+| `backend/schemas.py` | Pydantic 核心契约（`AppSettings`、`SetupStatus`、`ChecklistItem`（含强制条款标记与原文引用核实字段）、`ScoringDocSummary`、`OverallScoringDimension`、`ScoringCriterionItem`、`ScoringPlan`、`ScoringSummary`（含 `failed_criteria`、`failed_weighted_max`、`evaluated_rate_pct`、`is_complete`）、`TelemetrySnapshot`、`InspectionReport`、`ProjectDetail`）与防否定倒挂的枚举归一化 / LLM 载荷校验器 |
 | `backend/db.py` | SQLite WAL 连接池锁管理、强制配置就绪校验、自动增量列迁移（`scoring_doc_json` / `scoring_plan_json`）、项目 CRUD、检查项与评分项原子断点持久化、会话历史与 `token_ledger` 聚合统计 |
 | `backend/parsers/excel_parser.py` | 统一电子表格与内嵌 OLE2 工作簿解析器：支持 `.xlsx`/`.xlsm`（`openpyxl` 合并单元格展开、隐藏表过滤、`ROUND_HALF_UP` 无缓存公式安全求值与 `%` 百分比保留）、零依赖纯 Python OLE2 CFB 容器解包（`Package` / `\x01Ole10Native` / BIFF8 `.xls` 含隐藏表过滤与百分比格式识别）、`.csv` 自动编码与分隔符嗅探、以及共享批注/横幅/编号汇总行识别 |
 | `backend/parsers/template_comparator.py` | 招标内嵌 Excel 模板格式一致性确定性比对引擎：自动将招标附件模板与投标正文表格及内嵌 Excel 对齐，执行 NFKC 与 `*`/`★`/`▲` 表头归一化、严格括号计量单位一致性校验（如 `元` vs `万元` 致命拦截且不误伤 `人民币`/`含平台费`），核查列数、缺列、多余列、列顺序、表头差异、固定行项、空白单元格与占位符，并自动跳过纯评分表、批注/横幅行、编号汇总行与填写引导行 |
-| `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/文本框（DrawingML/VML）/`<a:blip>` 与 VML 图片引用及 `word/embeddings/*`（`<w:object>` / `<o:OLEObject>`）内嵌 Excel 附件锚定；支持 `word/numbering.xml` 自动编号还原、跳过修订删除与 `mc:Fallback` 重复、解包 `w:sdt`/`w:customXml`、保留带图 TOC 样式段与嵌套表行边界、以及结合目录 `PAGEREF`/书签验证与版面页码校准器生成 `paragraph_pages` 与精准 `page_hint` |
+| `backend/parsers/docx_parser.py` | 原生 OOXML 流式解析段落/表格/文本框（DrawingML/VML）/单 `<w:drawing>` 多 `<a:blip>` 组合图与 VML 图片引用及 `word/embeddings/*`（`<w:object>` / `<o:OLEObject>`）内嵌 Excel 附件锚定；支持 `word/numbering.xml` 自动编号还原、跳过修订删除与 `mc:Fallback` 重复、解包 `w:sdt`/`w:customXml`、保留带图 TOC 样式段与嵌套表行边界、以及结合目录 `PAGEREF`/书签验证与版面页码校准器生成 `paragraph_pages` 与精准 `page_hint` |
 | `backend/parsers/pdf_parser.py` | 基于 PyMuPDF (`fitz`) `dict` 版面布局解析：自动识别剥离多页重复页眉页脚、基于正文字号中位数与加粗/编号启发式分章、按同页 Y 坐标交错挂载书签/段落/表格/图片并消除表格内文重复、表行对齐与空单元格预警、PDF 嵌入式 Excel 附件提取与精准 `paragraph_pages` |
-| `backend/parsers/indexer.py` | 封面/标段元数据提取、全节无截断 BM25F 检索器（NFKC/ISO 常见拼错归一/`★`/`▲`/标段复合词分词、防否定短语误加分、精准段落级证据锚定 `find_best_passages`）、边界感知多格式标段隔离（保留共享标段）、`★`/`▲` 强制条款确定性提取与无损摘要兜底、7 类零 Token 确定性红线扫描器（含去重、非机构词豁免与精确页码提示）、AST v4 版本化缓存 |
-| `backend/llm/gateway.py` | `LLMGateway`（四角色路由、`/models` 能力与清单拉取、确定性默认 `temperature=0.0`、`reasoning_effort="low"` 与 HTTP 400 自动降级、防截断 JSON 抢救 `repair_truncated_json` 与孤立 `</think>` 清理、401/403/404 快速失败、429 `Retry-After` 退避、单轮 JSON 修复重试、CJK 感知独立 Token 兜底估算）与 `ProjectEventBus`（含增量复检准确 ETA 基准 `base_completed`） |
-| `backend/llm/prompts.py` | 针对中国大陆招投标定制的多角色防幻觉 System Prompts（要求逐字复制 `verbatim_quotes`、严格数值门槛核验、`★`/`▲` 强制条款提取、视觉验图防编造、双层评分体系规划、分工模拟评标、跨项去重报告总装与会话控制） |
-| `backend/agents/scoring_engine.py` | 三级评分表获取与多 Agent 分工评分引擎（独立上传 Excel → 招标文件按标段去重提取 → 行业惯例加权构思）、双文档联合检索评分（防否定词串标、多实体资质/承诺证明召回补齐含表格与内嵌 Excel、轮询跨节视觉采图）、单条 `[0, max_score]` 边界钳制与确定性加权汇总（`aggregate_scoring_summary`） |
-| `backend/agents/master_agent.py` | 0-Token 上传预检确认（含内嵌 Excel 模板比对与评分表状态）、双文档规划拆解、`★`/`▲` 强制条款确定性覆盖补齐与清单去重、双层评分表构建、基于真实检索章节字数与角色单价的 `_estimate_plan_metrics` 预估、任务锁与 `/cancel` 取消控制 |
-| `backend/agents/worker_engine.py` | 异步并发逐项核查与并发分工评分（单条超时与评分异常隔离、原子 `update_scoring_criterion` 落盘、`asyncio.CancelledError` 安全回退）、事后原文引用核实（`verify_worker_quotes` 自动降级未核实 `passed` 并跨节重定位）、单轮 Schema 修复重试、单调视觉降级与扩展致命红线硬锁 |
-| `backend/agents/report_agent.py` | 全局响应统计（含失败项一致计入）、跨 Worker 发现去重、模板比对汇总、加权模拟评分总装、单调封标结论与就绪度硬门禁（致命风险强制拦截并封顶就绪分，含本地化中文兜底风险报告） |
-| `backend/exporters/` | 共享实时评分视图（`_scoring_view.py` 始终基于 `scoring_plan` 实时重算评分汇总并本地化枚举状态），驱动真同源 React+Tailwind v4 交互式静态 HTML（`html_exporter.py`，脱敏 `source_key` 与路径）、正式 Word（`docx_exporter.py`）与多 Sheet Excel（`xlsx_exporter.py`）三端一致导出 |
+| `backend/parsers/indexer.py` | 封面/标段元数据提取、全节无截断 BM25F 检索器（NFKC/ISO 常见拼错归一/`★`/`▲`/标段复合词分词、防否定短语误加分、精准段落级证据锚定 `find_best_passages`）、支持斜杠/顿号合写（如 `A/B/E标段`）的共享多标段隔离（`extract_lot_codes_from_text`）、`★`/`▲` 强制条款确定性提取与无损摘要兜底、高覆盖紧凑大纲（最多 9 类去重兄弟标题+重复计数）、7 类零 Token 确定性红线扫描器（精准收紧空节致命词、覆盖二级签章页、去重与非机构词豁免）、AST v4 版本化缓存 |
+| `backend/llm/gateway.py` | `LLMGateway`（四角色路由、`/models` 能力与清单拉取、确定性默认 `temperature=0.0`、`reasoning_effort="low"` 与 HTTP 400 自动降级、`finish_reason="length"` 空/不可抢救输出自动翻倍 `max_tokens` 单次升配重试（封顶 8192）与 `repair_truncated_json`、多模态单次图片上限升至 6 张、孤立 `</think>` 清理、401/403/404 快速失败、429 `Retry-After` 退避、单轮 JSON 修复重试、CJK 感知独立 Token 兜底估算）与 `ProjectEventBus`（含增量复检准确 ETA 基准 `base_completed`） |
+| `backend/llm/prompts.py` | 针对中国大陆招投标定制的多角色防幻觉 System Prompts（要求逐字复制 `verbatim_quotes`、可编辑 `.docx` 签章占位行不误判废标红线、封顶加分资质项防全有全无误判、严格数值门槛核验、`★`/`▲` 强制条款提取、视觉验图防编造、双层评分体系规划、分工模拟评标、评分异常禁误归因投标质量与跨项去重报告总装） |
+| `backend/agents/scoring_engine.py` | 三级评分表获取与多 Agent 分工评分引擎（独立上传 Excel → 招标文件按共享多标段隔离与单元/正文分值规则提取及完整表格摘要兜底 → 行业惯例加权构思）、双文档联合检索评分（防否定词串标、多实体证明召回补齐、跨节轮询与首中尾均匀采图 `select_vision_media_ids` 至多 5 张）、单条 `[0, max_score]` 钳制与 `Decimal`/`ROUND_HALF_UP` 确定性加权汇总（异常项显式暴露 `failed_criteria`/`is_complete` 与限定评级） |
+| `backend/agents/master_agent.py` | 0-Token 上传预检确认（含内嵌 Excel 模板比对与评分表状态）、双文档规划拆解、`★`/`▲` 强制条款确定性覆盖补齐与清单去重、双层评分表构建、按推理模型思维链 Token 与耗时校准的 `_estimate_plan_metrics` 预估、任务锁与 `/cancel` 取消控制 |
+| `backend/agents/worker_engine.py` | 异步并发逐项核查与并发分工评分（单条超时与评分异常隔离、原子 `update_scoring_criterion` 落盘、`asyncio.CancelledError` 安全回退）、多实体与兄弟节多样性检索（`top_k=9` 防同类叶节饥饿）、事后原文引用核实（`verify_worker_quotes` 自动降级未核实 `passed` 并跨节重定位）、5 图轮询/均匀采样视觉核验、单轮 Schema 修复重试、单调视觉降级与扩展致命红线硬锁 |
+| `backend/agents/report_agent.py` | 全局响应统计（致命红线去重防重复计分、明确区分确定性预警与形式瑕疵、含失败项一致计入）、跨 Worker 发现去重、模板比对汇总、加权模拟评分总装（向总装模型显式注入 `failed_criteria` 防误归因）、单调封标结论与就绪度硬门禁 |
+| `backend/exporters/` | 共享实时评分与条款视图（`_scoring_view.py` 实时重算含异常项与 `ROUND_HALF_UP` 的评分汇总、分离 `★强制` 与 `▲关键`），驱动 3 级分层 WebP 压缩（体积直降 ~70% 且支持超限占位）与 v4 AST 全字段序列化的交互式静态 HTML（`html_exporter.py`）、正式 Word（`docx_exporter.py`）与风险优先排序多 Sheet Excel（`xlsx_exporter.py`）三端一致导出 |
 | `packaging/` & `scripts/build_windows.ps1` | Windows `.ico` 多尺寸图标生成、`packaging/bidguard.spec`（`--onedir` 捆绑 `frontend/dist` / `docx` / `certifi` / `pymupdf` / `PIL` WebP / VC++ 运行库 DLL，剔除 `tkinter`）、`packaging/bidguard.iss`（Inno Setup 单文件中文安装程序）与一键构建带版本号的 `BidGuard-v<ver>-Setup-x64.exe` + `BidGuard-v<ver>-Windows-x64.zip` |
 | `.github/workflows/release.yml` | GitHub Actions `windows-latest` 流水线：前端编译 → `pytest` 门禁 → PyInstaller 打包 → `BidGuard.exe --self-test` 冒烟 → Inno Setup 编译 → 自动发布带版本号的 `BidGuard-v<ver>-Setup-x64.exe` 与 `BidGuard-v<ver>-Windows-x64.zip` 至 GitHub Release |
-| `backend/routers/*.py` | `projects.py`（8MB 流式上传、样本挂载、章节/图片预览）、`chat_stream.py`（对话、运行、SSE）、`reports.py`（导出）、`settings.py`（配置与连通性测试） |
+| `backend/routers/*.py` | `projects.py`（8MB 流式上传、样本挂载、含 v4 AST `number_label`/`paragraph_pages`/`page_estimated`/`empty_cells` 的章节与图片预览）、`chat_stream.py`（对话、运行、SSE）、`reports.py`（导出）、`settings.py`（配置与连通性测试） |
 
 ### 2.3 前端代码模块清单
 
@@ -84,16 +84,16 @@
 | :--- | :--- |
 | `frontend/index.html` | 页面骨架与首屏防闪烁（FOUC-free）深浅色模式同步脚本 |
 | `frontend/src/theme.ts` | `useTheme` 状态钩子：管理 `light` / `dark` / `system` 三态、`localStorage` 持久化与系统 `prefers-color-scheme` 实时监听 |
-| `frontend/src/index.css` | Tailwind v4 `@custom-variant dark` 类驱动声明及 macOS 材质样式体系（`.macos-toolbar`、`.macos-sidebar`、`.macos-card`、`.macos-popover`、`.macos-segmented` 等） |
-| `frontend/src/snapshot.ts` | 离线静态 HTML 快照适配器：读取内嵌 `#bidguard-report-snapshot` JSON，提供同步章节详情检索与内嵌 WebP 扫描件解析 |
-| `frontend/src/App.tsx` | 全局布局状态编排（支持工作台三栏在线模式与离线双栏交互报告模式）、`EventSource` 实时事件订阅、全局快捷键（`⌘,`、`⌘\`） |
-| `frontend/src/components/TopToolbar.tsx` | 顶栏：侧栏开关、项目/标段/离线报告徽章、居中实时遥测胶囊与模型用量浮层、一键「导出报告」HTML 下载、深浅色切换、设置入口 |
+| `frontend/src/index.css` | Tailwind v4 `@custom-variant dark` 类驱动声明、macOS 材质样式体系、`:focus-visible` 蓝环与完整多页浅色高对比 `@media print` 打印/导 PDF 规则 |
+| `frontend/src/snapshot.ts` | 离线静态 HTML 快照适配器：读取内嵌 `#bidguard-report-snapshot` JSON，提供同步 v4 章节详情检索、内嵌 WebP 扫描件解析与 `hasSnapshotMedia`/`getSnapshotOmittedMediaCount` 省略图感知 |
+| `frontend/src/App.tsx` | 全局布局状态编排：在线三栏工作台模式 + 离线宽屏（`>=1080px`）报告/原文左右联动分栏模式（执行记录默认收起为抽屉）、`EventSource` 实时事件订阅、全局快捷键（`⌘,`、`⌘\`） |
+| `frontend/src/components/TopToolbar.tsx` | 顶栏：侧栏/执行记录抽屉开关、自适应全宽项目标题与标段/离线徽章、居中实时遥测胶囊（离线窄窗自动折叠为图标浮层）、一键「导出报告」/离线「打印」按钮、深浅色切换、设置入口 |
 | `frontend/src/components/Sidebar.tsx` | 左栏：macOS Source List 风格项目列表、状态指示点、缓存占用展示与一键清理 |
-| `frontend/src/components/MasterChatPane.tsx` | 中栏：双文档槽（含招标内嵌 Excel 数量提示）+ 独立评分表上传条（`.xlsx/.xlsm/.xls/.csv` 拖拽/选择/移除）与 Master 会话流 |
-| `frontend/src/components/InspectorPane.tsx` | 右栏容器：`实况` / `报告` / `原文` 三段式 macOS 分段控制器（自适应在线分屏与离线全宽布局） |
-| `frontend/src/components/LiveRunView.tsx` | 实况视图：可折叠形式预警卡片、实时评分表任务区（总评分权重与逐项打分进度）、五大维度分组清单与自定义 macOS 复选框 |
-| `frontend/src/components/ReportView.tsx` | 报告视图：顶部醒目「模拟最终评分」Hero 卡片（最终综合评分、评级、来源、技术标得分与总评分表加权维度进度条）、封标结论与就绪度卡、优先整改项、`评分明细` / `模板比对` / `问题` / `红线` / `形式` 多维筛选 |
-| `frontend/src/components/EvidenceView.tsx` | 原文视图：条款/评分项对照卡（含招标要求证据、打分理由与提分建议）、章节快速跳转、原文段落、支持展开长表格、内嵌 Excel 工作表渲染、扫描件画廊与全屏灯箱 |
+| `frontend/src/components/MasterChatPane.tsx` | 中栏：双文档槽（自动剥离内部上传前缀显示文件名、含招标内嵌 Excel 数量提示）+ 独立评分表上传条与 Master 会话流 |
+| `frontend/src/components/InspectorPane.tsx` | 右栏容器：`实况` / `报告` / `原文` 三段式 macOS 分段控制器；通过 CSS `hidden` + 滚动位置恢复保持切换 `原文` 零状态丢失，宽屏离线模式自动切换左右联动分栏 |
+| `frontend/src/components/LiveRunView.tsx` | 实况视图：可折叠形式预警卡片、实时评分表任务区（含 `异常`/`估算`/`待现场` 明确状态）、五大维度分组清单（含 `★`/`▲` 与 `未核实` 徽章）与自定义 macOS 复选框 |
+| `frontend/src/components/ReportView.tsx` | 报告视图：结论优先层级（顶部「封标结论与就绪度卡」+ 可点击五维分类健康条 + 核心风险/优先整改，下方「模拟最终评分卡」含评分异常警示、行业惯例琥珀提示与主要扣分项）、对齐的 `红线风险` 筛选与风险优先排序、实时搜索（`/`）/快捷筛选/键盘上下步进（`j`/`k`）、本地持久化「已整改」销项勾选与一键「复制整改清单」 |
+| `frontend/src/components/EvidenceView.tsx` | 原文视图：未定位章节保护卡（杜绝静默退回封面）、逐字引文 `<mark>` 高亮与自动滚动定位、`~P42` 估算页码与多页段落分隔线、可搜索章节大纲浮层与前后章翻页、仅高亮实标空单元格的吸顶表头表格、分页扫描件画廊（含省略图占位）与支持旋转/缩放/键盘翻页的全屏灯箱 |
 | `frontend/src/utils/setupHelpers.ts` | 前端配置完整性校验与智能模型推荐辅助模块（验证 Base URL / API Key / 四角色绑定、自动对齐供应商与模型） |
 | `frontend/src/components/ModelPicker.tsx` | 共享可搜索 macOS 模型下拉选择器（支持实时 `/models` 列表、预设常用模型兜底、手动输入模型 ID、`VL` 标识与单价联动） |
 | `frontend/src/components/SetupGate.tsx` | 强制首次初始化配置门禁：两步式原生向导（第一步「配置 API」→ 第二步「选择模型」），未完成前严禁进入主工作台，支持浅色/深色/自动外观 |
@@ -262,6 +262,35 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 8.6 — `v0.8.0` 实战报告全维度诊断修复与离线/在线报告阅读体验重构（2026-12-25）
+- **阶段目标**：基于真实 453 页银行竞争性磋商响应文件生成的 19.44 MB 离线 HTML 核查报告做端到端取证审计，根治全部线上执行缺陷（可编辑 `.docx` 未盖章红线风暴、推理模型评分截断崩溃、多标段招标评分表漏提降级行业惯例、`58.9/100 良好` 评分矛盾、4 图视觉截断、多实体/兄弟节检索饥饿、致命红线重复计分、19 MB 报告体积膨胀），并从标书审核与整改工作流视角彻底重构报告与原文交互体验。
+- **核心变更内容**：
+  1. **后端执行准确度、评分韧性与检索深度修复（`backend/schemas.py` / `gateway.py` / `prompts.py` / `docx_parser.py` / `indexer.py` / `scoring_engine.py` / `worker_engine.py` / `report_agent.py` / `master_agent.py` / `config.py`）**：
+     - **评分表精准提取与异常透明**：在 `indexer.py` / `scoring_engine.py` 新增共享 `extract_lot_codes_from_text`（支持 `A/B/E标段`、`A、B、E标段`、`第一、二、三标段` 等合写多标段），以 `build_lot_excluded_section_ids` 替代朴素前缀过滤，扩展磋商评审标题词与单元格/正文分值规则匹配，并在 `has_explicit=False` 兜底时传入含表格与内嵌 Excel 的标段摘要；在 `ScoringSummary` 新增 `failed_criteria`、`failed_weighted_max`、`evaluated_rate_pct`、`is_complete`，统一 `Decimal`/`ROUND_HALF_UP` 舍入，存在异常评分项时强制限定评级（如 `评分不完整（已评良好）`）、剔除异常项出 `top_deductions` 并向报告总装显式告警防误归因。
+     - **推理模型防截断崩溃与视觉采图升级**：上调评分（`2048→4096`）、评分视觉（`1024→2048`）、核查视觉（`2048→3072`）与报告总装（`6144→8192`）输出上限，并在 `LLMGateway.chat_json` 遇到空/不可抢救 `finish_reason="length"` 且 `max_tokens <= 4096` 时自动翻倍单次升配重试（封顶 `8192`）；多模态图片上限由 `4→6`、核查与评分视觉由 `[:3]→[:5]` 并切换 `select_vision_media_ids`（跨节轮询 + 长扫描批首中尾均匀采样）。
+     - **消除可编辑 `.docx` 盖章误报风暴与检索饥饿**：Prompt 明确可编辑 Word 草稿已具备完整签章占位行时不因缺红章图降级（仅给封标前盖章提醒）且封顶加分资质项不按全有全无误判，Worker 显式传入 `file_type`；收紧 `empty_section` 致命关键词使 `企业信用等级证书` 保持 `warning`（不误触发废标红线），扩展 `seal_signature_slot` 至二级签章节并纳入 `控股`/`承诺函`/`无违法`；升级 `_retrieve_checklist_candidates`（`top_k=9`、同类标题限流防 `社保` 淹没 `履历`/`学历`、`covered_bcs` 优先专项回补+淘汰保护）与 `build_response_outline_summary`（最多 9 类兄弟标题+重复计数）；修复 `report_agent` 致命红线重复计分、单 `<w:drawing>` 多 `<a:blip>` 组合图提取及推理模型 `_estimate_plan_metrics` 预估校准。
+  2. **离线 HTML 3 级分层 WebP 瘦身与三端导出/API 同步（`backend/routers/projects.py` / `backend/exporters/_scoring_view.py` / `html_exporter.py` / `docx_exporter.py` / `xlsx_exporter.py`）**：
+     - API 与 HTML 快照全量透出 v4 AST `number_label`、`page_estimated`、`paragraph_pages` 及 `tables[].empty_cells`；
+     - `html_exporter.py` 实现 3 级 WebP 压缩（T1 引证图 `920/q62/m4`、T2 命中节图 `640/q48/m4`、T3 未引用节 `420/q38/m4` 上限 200 张并记录 `omitted_media_count`，缓存键参数化防旧缓存命中），20 扫描件合成基准体积由 `6.51 MiB → 1.94 MiB`（降幅 **70.2%**）；
+     - `_scoring_view.py` 与 DOCX/XLSX/HTML 同步输出评分异常警示、限定评级、风险优先排序（XLSX）及分离 `★强制`/`▲关键` + `[引用未核实]` 标记。
+  3. **报告阅读体验与交互闭环全面重构（`frontend/src/types.ts` / `snapshot.ts` / `index.css` / `App.tsx` / `TopToolbar.tsx` / `InspectorPane.tsx` / `ReportView.tsx` / `EvidenceView.tsx` / `LiveRunView.tsx` / `MasterChatPane.tsx`）**：
+     - **结论优先与零矛盾卡片**：将「封标结论与就绪度卡」置顶、「模拟最终评分卡」置下；渲染此前未展示的五维可点击「分类健康条」、「核心风险」与「主要扣分项」；对齐 `红线` KPI 与 `红线风险` 筛选数并统一风险优先排序；清晰透出 `★`/`▲`、`未核实`（剥离正文原始前缀）、`视觉已验`、`异常`/`估算`/`待现场` 及醒目的 `行业惯例构建` 提示。
+     - **宽屏离线左右联动分栏与零状态丢失**：离线报告默认收起「执行记录」为抽屉，宽屏（`>=1080px`）采用左侧报告/清单 + 右侧实时联动原文双栏；单栏切换 `原文` 改用 CSS `hidden` 保持挂载并恢复 `scrollTop`，筛选/搜索/滚动零重置，且提供 `← 返回报告`。
+     - **完整审校与整改工作流**：新增实时搜索（`/`）、多维快捷开关（`仅强制`/`仅未核实`/`仅未整改`）、`localStorage` 持久化「已整改 X/Y」销项勾选、一键「复制整改清单」Markdown、键盘步进（`j`/`k`）以及无裁剪多页浅色高对比 `@media print` 打印/导 PDF。
+     - **原文核对增强与 WCAG AA 全量达标**：杜绝未定位条款静默回落封面（显示明确引导卡）；支持逐字引文 `<mark>` 高亮与自动滚动、`~P42` 估算页码与多页段落分隔线、可搜索章节大纲浮层与前后翻页、仅标红实标 `empty_cells` 的吸顶表头表格、分页扫描件画廊（含省略图占位）与支持 `90°` 旋转/缩放/翻页的灯箱；全量修复浅色模式色板对比度至 WCAG AA ≥ 4.5:1。
+- **涉及主要文件**：
+  - 后端执行与解析：`backend/schemas.py`、`backend/config.py`、`backend/llm/gateway.py`、`backend/llm/prompts.py`、`backend/parsers/docx_parser.py`、`backend/parsers/indexer.py`、`backend/agents/scoring_engine.py`、`backend/agents/worker_engine.py`、`backend/agents/report_agent.py`、`backend/agents/master_agent.py`
+  - 导出与路由：`backend/routers/projects.py`、`backend/exporters/_scoring_view.py`、`backend/exporters/html_exporter.py`、`backend/exporters/docx_exporter.py`、`backend/exporters/xlsx_exporter.py`
+  - 前端 UI：`frontend/src/types.ts`、`frontend/src/snapshot.ts`、`frontend/src/index.css`、`frontend/src/App.tsx`、`frontend/src/components/TopToolbar.tsx`、`frontend/src/components/InspectorPane.tsx`、`frontend/src/components/ReportView.tsx`、`frontend/src/components/EvidenceView.tsx`、`frontend/src/components/LiveRunView.tsx`、`frontend/src/components/MasterChatPane.tsx`
+  - 自动化测试与文档：`tests/test_report_execution_fixes.py`（新增 13 项）、`tests/test_export_and_snapshot.py`（新增 6 项）、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npx tsc --noEmit --noUnusedLocals --noUnusedParameters && npm run build)` 零错误零告警通过，编译产物 CSS 零 `prefers-color-scheme`
+  - `.venv/bin/pytest -v` **91/91** 全量自动化测试通过（原 72 项 + 新增 19 项离线合成回归测试），全库 Python AST 未用导入审计为 0
+  - Headless Microsoft Edge CDP 实测合成离线 HTML 报告（浅色/深色 × `1440×900` / `1024×768` / `820×768` / `390×844` 共 8 组视口）：0 控制台报错、0px 横向溢出、浅色模式 DOM WCAG AA 对比度 0 失败、`@media print` 多页无裁剪且自动强制浅色、左右联动/单栏滚动保持/引文高亮/旋转缩放灯箱/勾选销项/复制清单全闭环验证通过
+  - 涉密安全自检通过：零客户报告原件或标书文件（`*.docx`/`*.pdf`/`*.xlsx`/`*.html`）、零 `data/` 缓存或密钥进入仓库
+
+---
 
 ### Milestone 8.5 — `v0.8.0` 全链路准确度与鲁棒性深度重构（解析/检索 + LLM 核查防幻觉 + 评分/模板/导出）（2026-12-25）
 - **阶段目标**：对 BidGuard 全核心流水线（DOCX/PDF 解析与证据检索、LLM 规划/核查/汇总防幻觉与韧性、评分引擎/内嵌 Excel 模板比对与多端导出一致性）进行系统性弱点诊断与精度升级，消除真实标书中的漏图、错页、跨标段误排、幻觉误放行、多标段评分表翻倍及导出数据漂移等关键问题。

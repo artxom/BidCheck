@@ -9,6 +9,7 @@ from typing import Any
 
 from backend.agents.scoring_engine import build_scoring_plan
 from backend.agents.worker_engine import execute_inspection_workflow
+from backend.config import is_reasoning_model
 from backend.db import (
     append_message,
     get_project,
@@ -423,7 +424,7 @@ def _estimate_plan_metrics(
     response_ast: DocumentAST | None = None,
     scoring_plan: ScoringPlan | None = None,
 ) -> tuple[int, float, int]:
-    """Estimate pre-run tokens, CNY cost, and ETA from actual retrieved sections and role pricing."""
+    """Estimate pre-run tokens, CNY cost, and ETA from actual retrieved sections, model type, and role pricing."""
     settings = get_settings()
     enabled = [it for it in items if it.enabled]
     scoring_enabled = [c for c in (scoring_plan.criteria if scoring_plan else []) if c.enabled]
@@ -435,6 +436,18 @@ def _estimate_plan_metrics(
     text_conc = max(1, text_route.concurrency if text_route else 6)
     vision_conc = max(1, vision_route.concurrency if vision_route else 3)
     vision_enabled = bool(vision_route and vision_route.enabled)
+
+    text_is_reasoning = is_reasoning_model(text_route.model if text_route else "")
+    vision_is_reasoning = is_reasoning_model(vision_route.model if vision_route else "")
+    report_is_reasoning = is_reasoning_model(report_route.model if report_route else "")
+
+    chk_out_per_item = 1350 if text_is_reasoning else 420
+    sc_out_per_item = 1550 if text_is_reasoning else 480
+    vis_out_per_item = 950 if vision_is_reasoning else 220
+    rep_out_tokens = 2200 if report_is_reasoning else 1000
+    text_sec_per_item = 15.0 if text_is_reasoning else 5.5
+    vision_sec_per_call = 12.0 if vision_is_reasoning else 5.5
+    report_sec_base = 18.0 if report_is_reasoning else 8.0
 
     text_in_tokens = 0
     text_out_tokens = 0
@@ -449,44 +462,44 @@ def _estimate_plan_metrics(
             candidates = retriever.search(
                 f"{it.title} {it.requirement_text}",
                 keywords=it.search_keywords,
-                top_k=7,
+                top_k=9,
             )
-            cand_chars = min(14000, sum(min(5400, s.char_count) + 180 for s in candidates))
-            prompt_chars = cand_chars + outline_len + 950
+            cand_chars = min(15000, sum(min(5400, s.char_count) + 180 for s in candidates))
+            prompt_chars = cand_chars + outline_len + 1050
             text_in_tokens += int(prompt_chars * 0.68)
-            text_out_tokens += 320
+            text_out_tokens += chk_out_per_item
 
             if it.requires_vision and vision_enabled:
                 c_mids: list[str] = []
-                for c_sec in candidates[:4]:
+                for c_sec in candidates[:5]:
                     c_mids.extend(c_sec.media_ids)
                     for tb in c_sec.tables:
                         c_mids.extend(tb.media_ids)
-                img_cnt = min(3, max(1, len(set(c_mids))))
+                img_cnt = min(5, max(1, len(set(c_mids))))
                 vision_in_tokens += img_cnt * 780 + 350
-                vision_out_tokens += 160
+                vision_out_tokens += vis_out_per_item
                 vision_calls += 1
     else:
-        text_in_tokens = len(enabled) * 4200
-        text_out_tokens = len(enabled) * 320
+        text_in_tokens = len(enabled) * 4400
+        text_out_tokens = len(enabled) * chk_out_per_item
         for it in enabled:
             if it.requires_vision and vision_enabled:
-                vision_in_tokens += 2 * 780 + 350
-                vision_out_tokens += 160
+                vision_in_tokens += 3 * 780 + 350
+                vision_out_tokens += vis_out_per_item
                 vision_calls += 1
 
     # Add scoring workers' token & latency footprint
     for sc in scoring_enabled:
-        text_in_tokens += 5200
-        text_out_tokens += 360
+        text_in_tokens += 5400
+        text_out_tokens += sc_out_per_item
         if sc.requires_vision and vision_enabled:
-            vision_in_tokens += 2 * 780 + 350
-            vision_out_tokens += 150
+            vision_in_tokens += 3 * 780 + 350
+            vision_out_tokens += vis_out_per_item
             vision_calls += 1
 
     total_work = len(enabled) + len(scoring_enabled)
-    report_in_tokens = total_work * 140 + 1400 if total_work else 0
-    report_out_tokens = 800 if total_work else 0
+    report_in_tokens = total_work * 150 + 1500 if total_work else 0
+    report_out_tokens = rep_out_tokens if total_work else 0
 
     t_in_p = text_route.input_price_per_m if text_route else 0.8
     t_out_p = text_route.output_price_per_m if text_route else 2.0
@@ -512,7 +525,11 @@ def _estimate_plan_metrics(
         + report_in_tokens
         + report_out_tokens
     )
-    est_sec = int((total_work * 4.8) / text_conc + (vision_calls * 5.0) / vision_conc + 7)
+    est_sec = int(
+        (total_work * text_sec_per_item) / text_conc
+        + (vision_calls * vision_sec_per_call * 0.65) / vision_conc
+        + report_sec_base
+    )
     return est_tokens, round(est_cost, 3), max(8, est_sec)
 
 

@@ -60,16 +60,42 @@ _CN_LOT_NUM_TO_DIGIT = {
     "一": "1", "二": "2", "三": "3", "四": "4", "五": "5",
     "六": "6", "七": "7", "八": "8", "九": "9", "十": "10",
 }
-_DIGIT_TO_CN_LOT_NUM = {v: k for k, v in _CN_LOT_NUM_TO_DIGIT.items()}
-_INLINE_LOT_MARKER_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])([A-Z]|\d{1,2})\s*(?:标段|分标|包)|(?:标段|分标|包)\s*([A-Z]|\d{1,2})(?![A-Za-z0-9])|第\s*([一二三四五六七八九十]|\d{1,2})\s*(?:标段|分标|包))"
+_PREFIX_LOT_LIST_RE = re.compile(
+    r"(?<![A-Z0-9])第?\s*([A-Z]|\d{1,2})((?:\s*[/、,，及和与]\s*(?:[A-Z]|\d{1,2}))*)\s*(?:标段|分标|包)"
 )
+_CN_PREFIX_LOT_LIST_RE = re.compile(
+    r"(?:第\s*([一二三四五六七八九十])((?:\s*[/、,，及和与]\s*[一二三四五六七八九十])*)\s*(?:标段|分标|包)"
+    r"|(?<![一二三四五六七八九十])([一二三四五六七八九十])((?:\s*[/、,，及和与]\s*[一二三四五六七八九十])*)\s*(?:标段|分标))"
+)
+_SUFFIX_LOT_LIST_RE = re.compile(
+    r"(?:标段|分标|(?<![打发承分外全红钱背礼书压缩软硬原])包)\s*[：:]?\s*([A-Z]|\d{1,2})((?:\s*[/、,，及和与]\s*(?:[A-Z]|\d{1,2}))*)(?![A-Z0-9])"
+)
+_LOT_DELIM_RE = re.compile(r"[\s/、,，及和与]+")
 _ISO_TYPO_RE = re.compile(r"(?<![a-z0-9])is0(\d{4,5})(?![a-z0-9])")
 _ALNUM_CN_COMPOUND_RE = re.compile(r"(?<![a-z0-9])([a-z0-9])([标包级类档期年])")
 
 EXEMPT_CASE_KEYWORDS = ("业绩", "案例", "类似项目", "合同", "荣誉", "获奖", "简历", "证书", "著作权", "客户")
 KEY_TABLE_SECTION_KEYWORDS = ("报价", "控股", "管理关系", "人员", "满足情况", "偏离", "授权", "业绩")
-SEAL_REQUIRED_SECTIONS = ("磋商书", "投标函", "法定代表人身份证明", "授权书", "信用声明", "磋商报价表", "开标一览表")
+EMPTY_SECTION_FATAL_KEYWORDS = ("信用声明", "信用中国", "无违法", "报价", "资格证明", "营业执照", "授权书", "磋商书")
+SEAL_REQUIRED_SECTIONS = (
+    "磋商书",
+    "投标函",
+    "法定代表人身份证明",
+    "授权书",
+    "信用声明",
+    "磋商报价表",
+    "开标一览表",
+    "控股",
+    "承诺函",
+    "无违法",
+)
+_OUTLINE_PREFIX_RE = re.compile(
+    r"^\s*(?:第[一二三四五六七八九十\d]+[条款项章部分]\s*|"
+    r"[（(][一二三四五六七八九十\d]+[)）]\s*|"
+    r"(?!(?:19|20)\d{2}(?:[^\d]|$))\d+(?:\.\d+)+[、.．)）\s]*|"
+    r"(?!(?:19|20)\d{2}(?:[^\d]|$))\d+[、.．)）]\s*|"
+    r"[一二三四五六七八九十]+[、.．]\s*)"
+)
 
 
 def _normalize_lot_code(raw: str | None) -> str:
@@ -85,30 +111,24 @@ def _normalize_lot_code(raw: str | None) -> str:
     return m.group(1) if m else s
 
 
-def _lot_pattern_for_code(code: str) -> re.Pattern[str] | None:
-    """Build a boundary-checked regex matching Chinese lot markers for ``code`` without false substrings.
-
-    Avoids matching 'A包' inside 'JAVA包', 'B包' inside 'WEB包', or '1标段' inside '第11标段'.
-    """
-    c = _normalize_lot_code(code)
-    if not c:
-        return None
-    esc = re.escape(c)
-    alts = [
-        rf"(?<![A-Z0-9]){esc}\s*(?:标段|分标|包)",
-        rf"(?:标段|分标|包)\s*{esc}(?![A-Z0-9])",
-        rf"第\s*{esc}\s*(?:标段|分标|包)",
-    ]
-    cn_num = _DIGIT_TO_CN_LOT_NUM.get(c)
-    if cn_num:
-        c_esc = re.escape(cn_num)
-        alts.append(rf"(?<![一二三四五六七八九十])第?\s*{c_esc}\s*(?:标段|分标|包)")
-    return re.compile("|".join(alts))
-
-
-def _breadcrumb_has_lot(bc_upper: str, code: str) -> bool:
-    pat = _lot_pattern_for_code(code)
-    return bool(pat and pat.search(bc_upper))
+def extract_lot_codes_from_text(text: str) -> list[str]:
+    """Extract normalized lot codes from text, including delimiter-joined shorthands like
+    'A/B/E标段', 'A、B、E标段', '标段：A、B、E', '第一、二、三标段', while rejecting
+    false substrings like 'Java包', 'Web包', '第11标段' vs '1标段', and '分包1'."""
+    up = unicodedata.normalize("NFKC", text or "").upper()
+    out: list[str] = []
+    for pat in (_PREFIX_LOT_LIST_RE, _CN_PREFIX_LOT_LIST_RE, _SUFFIX_LOT_LIST_RE):
+        for m in pat.finditer(up):
+            groups = [g for g in m.groups() if g]
+            raw_joined = "".join(groups)
+            for tok in _LOT_DELIM_RE.split(raw_joined):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                norm = _CN_LOT_NUM_TO_DIGIT.get(tok, tok)
+                if norm and norm not in out:
+                    out.append(norm)
+    return out
 
 
 def extract_media_jpeg(ast: DocumentAST, media_id: str, max_side: int = 1280, quality: int = 80) -> Path | None:
@@ -410,15 +430,15 @@ def run_deterministic_scanners(
         ):
             _add(
                 "empty_section",
-                "fatal" if any(k in sec.breadcrumb for k in ("报价", "资格", "授权", "磋商书", "信用")) else "warning",
+                "fatal" if any(k in sec.breadcrumb for k in EMPTY_SECTION_FATAL_KEYWORDS) else "warning",
                 f"空章节无实质响应内容：{sec.title}",
                 f"章节「{sec.breadcrumb}」（{sec.page_label}）标题下既无正文表格，也无内嵌扫描件图片。",
                 sec,
                 sec.title,
             )
 
-        # 3e. Signature & seal slot check on formal declaration templates
-        if sec.level == 1 and any(sk in sec.title for sk in SEAL_REQUIRED_SECTIONS):
+        # 3e. Signature & seal slot check on formal declaration templates (L1 & L2)
+        if 1 <= sec.level <= 2 and any(sk in sec.title for sk in SEAL_REQUIRED_SECTIONS):
             joined = " ".join(sec.paragraphs) + " " + " ".join(t.markdown for t in sec.tables)
             has_seal_anchor = any(w in joined for w in ("盖章", "公章", "签章", "签字"))
             total_sec_imgs = len(sec.media_ids) + all_tbl_imgs
@@ -512,43 +532,27 @@ def build_lot_excluded_section_ids(
 ) -> set[str]:
     """Return section_ids belonging to non-target lots (or Chapter 5 contract boilerplate).
 
-    Handles multi-format lot labels (A标段/标段A/分标A/A分标/A包/包A/第1标段/第一标段) and preserves
-    shared sections whose breadcrumb explicitly includes the target lot alongside other lots.
+    Handles multi-format lot labels (A标段/标段A/分标A/A/B/E标段/A、B、E标段/标段：A、B、E/第1标段/第一标段)
+    and preserves shared sections whose breadcrumb includes the target lot alongside other lots.
     """
     excluded: set[str] = set()
     eff_lot = _normalize_lot_code(target_lot)
-    other_lot_patterns: list[re.Pattern[str]] = []
+    other_lot_codes: set[str] = set()
     if eff_lot and ast.detected_lots:
-        seen_other_codes: set[str] = set()
         for ld in ast.detected_lots:
             m = re.match(r"^([A-Z0-9一二三四五六七八九十]+)\s*[标分]?[段包号]?", ld)
             if m:
                 code = _normalize_lot_code(m.group(1))
-                if code and code != eff_lot and code not in seen_other_codes:
-                    seen_other_codes.add(code)
-                    pat = _lot_pattern_for_code(code)
-                    if pat is not None:
-                        other_lot_patterns.append(pat)
+                if code and code != eff_lot:
+                    other_lot_codes.add(code)
 
     for sec in ast.sections:
-        bc_up = unicodedata.normalize("NFKC", sec.breadcrumb).upper()
         if eff_lot:
-            has_target = _breadcrumb_has_lot(bc_up, eff_lot)
-            if not has_target:
-                if other_lot_patterns and any(pat.search(bc_up) for pat in other_lot_patterns):
+            found_lots = extract_lot_codes_from_text(sec.breadcrumb)
+            if found_lots and eff_lot not in found_lots:
+                if not other_lot_codes or any(c in other_lot_codes for c in found_lots):
                     excluded.add(sec.section_id)
                     continue
-                # Even if detected_lots was not populated on a synthetic AST, catch explicit other-lot breadcrumbs
-                if not other_lot_patterns:
-                    found_lots: set[str] = set()
-                    for m_in in _INLINE_LOT_MARKER_RE.finditer(bc_up):
-                        raw_code = m_in.group(1) or m_in.group(2) or m_in.group(3) or ""
-                        norm_code = _normalize_lot_code(raw_code)
-                        if norm_code:
-                            found_lots.add(norm_code)
-                    if found_lots and eff_lot not in found_lots:
-                        excluded.add(sec.section_id)
-                        continue
         if skip_contract and "第五章" in sec.breadcrumb and "合同" in sec.breadcrumb:
             excluded.add(sec.section_id)
     return excluded
@@ -1018,9 +1022,29 @@ def build_response_outline_summary(response_ast: DocumentAST, compact: bool = Tr
             agg_parts.append(f"共{tot_imgs}图")
         agg_str = " / ".join(agg_parts) if agg_parts else "空"
 
-        sample_names = "、".join(s.title[:20] for s in sub_buf[:3])
-        if len(sub_buf) > 3:
-            sample_names += "…"
+        # Group repeated sibling titles (e.g. 7x 社保缴纳证明) while preserving distinct sibling categories & years
+        distinct_counts: dict[str, int] = {}
+        distinct_display: dict[str, str] = {}
+        for s in sub_buf:
+            raw_t = s.title.strip()
+            clean_t = _OUTLINE_PREFIX_RE.sub("", raw_t).strip() or raw_t
+            m_yr = re.search(r"(20\d{2})", s.breadcrumb)
+            key = f"{m_yr.group(1)}:{clean_t}" if (m_yr and m_yr.group(1) not in clean_t) else clean_t
+            if key not in distinct_counts:
+                distinct_counts[key] = 0
+                disp = f"{m_yr.group(1)}{clean_t}" if (m_yr and m_yr.group(1) not in clean_t) else clean_t
+                distinct_display[key] = disp[:18]
+            distinct_counts[key] += 1
+
+        max_distinct = 9
+        shown_parts: list[str] = []
+        for k in list(distinct_counts.keys())[:max_distinct]:
+            cnt = distinct_counts[k]
+            lbl = distinct_display[k]
+            shown_parts.append(f"{lbl}×{cnt}" if cnt > 1 else lbl)
+        sample_names = "、".join(shown_parts)
+        if len(distinct_counts) > max_distinct:
+            sample_names += f"…等{len(distinct_counts)}类"
         loc_meta = " | ".join(x for x in (p_rng, agg_str) if x)
         lines.append(f"    ↳ 子节×{len(sub_buf)} ({loc_meta}): {sample_names}")
 

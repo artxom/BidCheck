@@ -41,7 +41,14 @@ interface MasterChatPaneProps {
   exportedAt?: string;
   exportingHtml?: boolean;
   onExportHtml?: () => void;
+  onCloseDrawer?: () => void;
   className?: string;
+}
+
+function cleanDisplayFilename(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const stripped = raw.replace(/^(?:tender|response|scoring)_+/i, '');
+  return stripped && !stripped.startsWith('.') ? stripped : raw;
 }
 
 function renderFormattedLine(line: string): React.ReactNode {
@@ -132,10 +139,11 @@ const DocSlotCard: React.FC<DocSlotCardProps> = ({
   const roleSamples = samples.filter((s) => s.guessed_role === role);
   const displaySamples = roleSamples.length > 0 ? roleSamples : samples.filter((s) => s.guessed_role !== 'scoring');
   const canBrowseResponse = readOnly && role === 'response' && Boolean(doc) && Boolean(onReadOnlyClick);
+  const shownFilename = cleanDisplayFilename(doc?.filename);
 
   return (
     <div
-      title={canBrowseResponse ? '浏览响应文件原文' : doc?.filename}
+      title={canBrowseResponse ? `浏览响应文件原文：${shownFilename}` : shownFilename}
       onDragOver={(e) => {
         if (readOnly) return;
         e.preventDefault();
@@ -191,22 +199,22 @@ const DocSlotCard: React.FC<DocSlotCardProps> = ({
           <Upload className="w-3.5 h-3.5 text-[#8E8E93] shrink-0" />
         )}
 
-        <span className="text-[11px] font-medium text-[#8E8E93] shrink-0">{label}</span>
+        <span className="text-[11px] font-medium text-[#6E6E73] dark:text-[#98989D] shrink-0">{label}</span>
 
         <span
           className={`text-[12px] truncate ${
             doc
               ? 'font-medium text-[#1D1D1F] dark:text-[#F5F5F7]'
-              : 'text-[#8E8E93] dark:text-[#636366]'
+              : 'text-[#6E6E73] dark:text-[#8E8E93]'
           }`}
         >
-          {isUploading ? `导入中 ${uploadPct}%` : doc ? doc.filename : readOnly ? '未导入' : '选择或拖入'}
+          {isUploading ? `导入中 ${uploadPct}%` : doc ? shownFilename : readOnly ? '未导入' : '选择或拖入'}
         </span>
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
         {doc && !isUploading && (
-          <span className="text-[10.5px] text-[#8E8E93] tabular-nums">
+          <span className="text-[10.5px] text-[#6E6E73] dark:text-[#98989D] tabular-nums">
             {doc.total_pages}页
             {(doc.total_embedded_spreadsheets ?? 0) > 0 && ` · ${doc.total_embedded_spreadsheets}表`}
           </span>
@@ -305,13 +313,14 @@ const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
   }, []);
 
   const scoringSamples = samples.filter((s) => s.guessed_role === 'scoring');
+  const shownScoringFilename = cleanDisplayFilename(scoringDoc?.filename);
 
   return (
     <div className="relative z-10 h-[38px] px-3.5 bg-[#FAFAFC]/65 dark:bg-[#1B1B1F]/65 border-b border-black/[0.06] dark:border-white/[0.07] flex items-center shrink-0">
       <div
         title={
           scoringDoc
-            ? `${scoringDoc.filename}（${scoringDoc.sheet_names.join(' / ')}）`
+            ? `${shownScoringFilename}（${scoringDoc.sheet_names.join(' / ')}）`
             : '上传独立评分表 Excel（.xlsx / .xls / .csv），留空则自动从招标文件提取或按行业惯例构思'
         }
         onDragOver={(e) => {
@@ -369,18 +378,18 @@ const ScoringSlotBar: React.FC<ScoringSlotBarProps> = ({
               }`}
             />
           )}
-          <span className="text-[11px] font-medium text-[#8E8E93] shrink-0">评分表</span>
+          <span className="text-[11px] font-medium text-[#6E6E73] dark:text-[#98989D] shrink-0">评分表</span>
           <span
             className={`text-[11.5px] truncate ${
               scoringDoc
                 ? 'font-medium text-[#1D1D1F] dark:text-[#F5F5F7]'
-                : 'text-[#8E8E93] dark:text-[#636366]'
+                : 'text-[#6E6E73] dark:text-[#8E8E93]'
             }`}
           >
             {isUploading
               ? `导入中 ${uploadPct}%`
               : scoringDoc
-                ? scoringDoc.filename
+                ? shownScoringFilename
                 : readOnly
                   ? scoringPlan?.source_label || '自动提取'
                   : '上传 Excel（可选，留空自动提取）'}
@@ -474,6 +483,7 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
   exportedAt,
   exportingHtml = false,
   onExportHtml,
+  onCloseDrawer,
   className,
 }) => {
   const [input, setInput] = useState('');
@@ -503,10 +513,26 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
 
   return (
     <section
-      className={`bg-white dark:bg-[#1E1E22] border-r border-black/[0.075] dark:border-white/[0.075] flex flex-col h-full ${
+      className={`bg-white dark:bg-[#1E1E22] border-r border-black/[0.075] dark:border-white/[0.075] flex flex-col h-full print-hidden ${
         className || 'flex-1 min-w-[320px]'
       }`}
     >
+      {readOnly && onCloseDrawer && (
+        <div className="h-[40px] px-3.5 border-b border-black/[0.065] dark:border-white/[0.075] bg-[#FAFAFC]/90 dark:bg-[#1B1B1F]/90 flex items-center justify-between shrink-0 select-none">
+          <span className="text-[12px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+            执行记录
+          </span>
+          <button
+            type="button"
+            onClick={onCloseDrawer}
+            aria-label="关闭执行记录"
+            className="w-6 h-6 rounded-[6px] text-[#6E6E73] dark:text-[#98989D] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Dual Document Bar — aligned pixel-for-pixel with InspectorPane 52px header */}
       <div className="relative z-20 h-[52px] px-3.5 bg-[#FAFAFC]/85 dark:bg-[#1B1B1F]/85 backdrop-blur-md border-b border-black/[0.065] dark:border-white/[0.075] flex items-center gap-2.5 shrink-0">
         <DocSlotCard
@@ -782,7 +808,7 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
 
       {/* Bottom Input Composer or Read-Only Snapshot Footer */}
       {readOnly ? (
-        <div className="h-[38px] px-3.5 border-t border-black/[0.06] dark:border-white/[0.07] bg-[#FAFAFC]/70 dark:bg-[#1B1B1F]/70 text-[11px] text-[#8E8E93] flex items-center justify-between tabular-nums shrink-0">
+        <div className="h-[38px] px-3.5 border-t border-black/[0.06] dark:border-white/[0.07] bg-[#FAFAFC]/70 dark:bg-[#1B1B1F]/70 text-[11px] text-[#6E6E73] dark:text-[#98989D] flex items-center justify-between tabular-nums shrink-0">
           <span>标书智检 · 交互式报告</span>
           {exportedAt && <span>{exportedAt}</span>}
         </div>
@@ -799,7 +825,7 @@ export const MasterChatPane: React.FC<MasterChatPaneProps> = ({
               {isRunning && (
                 <button
                   onClick={onCancelTask}
-                  className="px-2.5 py-1 rounded-full bg-[#FF3B30]/10 dark:bg-[#FF453A]/18 hover:bg-[#FF3B30]/18 dark:hover:bg-[#FF453A]/28 text-[#FF3B30] dark:text-[#FF6961] text-[11.5px] font-medium flex items-center gap-1 transition-colors"
+                  className="px-2.5 py-1 rounded-full bg-[#FF3B30]/10 dark:bg-[#FF453A]/18 hover:bg-[#FF3B30]/18 dark:hover:bg-[#FF453A]/28 text-[#DC2626] dark:text-[#FF6961] text-[11.5px] font-medium flex items-center gap-1 transition-colors"
                 >
                   <Square className="w-2.5 h-2.5 fill-current" />
                   <span>停止</span>

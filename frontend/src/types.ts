@@ -174,6 +174,13 @@ export interface CategoryStat {
   missing: number;
 }
 
+export interface EmptyCellAlert {
+  row_idx: number;
+  col_idx: number;
+  col_header?: string;
+  row_context?: string;
+}
+
 export interface EmbeddedSpreadsheetSheet {
   sheet_name: string;
   row_count: number;
@@ -183,6 +190,7 @@ export interface EmbeddedSpreadsheetSheet {
   rows: string[][];
   merged_ranges?: string[];
   markdown?: string;
+  empty_cells?: EmptyCellAlert[];
 }
 
 export interface EmbeddedSpreadsheet {
@@ -331,6 +339,10 @@ export interface ScoringSummary {
   top_deductions: string[];
   total_criteria: number;
   scored_criteria: number;
+  failed_criteria?: number;
+  failed_weighted_max?: number;
+  evaluated_rate_pct?: number;
+  is_complete?: boolean;
 }
 
 export interface InspectionReport {
@@ -424,9 +436,12 @@ export interface SectionDetail {
   section_id: string;
   level: number;
   title: string;
+  number_label?: string;
   breadcrumb: string;
   page_label: string;
+  page_estimated?: boolean;
   paragraphs: string[];
+  paragraph_pages?: number[];
   tables: {
     table_id: string;
     row_count: number;
@@ -434,6 +449,7 @@ export interface SectionDetail {
     headers: string[];
     rows: string[][];
     media_ids: string[];
+    empty_cells?: EmptyCellAlert[];
   }[];
   embedded_spreadsheets?: EmbeddedSpreadsheet[];
   media_ids: string[];
@@ -444,8 +460,10 @@ export interface OutlineSectionLite {
   section_id: string;
   level: number;
   title: string;
+  number_label?: string;
   breadcrumb: string;
   page_label: string;
+  page_estimated?: boolean;
   char_count: number;
   table_count: number;
   image_count: number;
@@ -455,6 +473,7 @@ export interface OfflineReportSnapshot {
   format: 'bidguard-static-report-v1';
   exported_at: string;
   app_version: string;
+  omitted_media_count?: number;
   project: ProjectDetail;
   outline: OutlineSectionLite[];
   deterministic_findings: DeterministicFinding[];

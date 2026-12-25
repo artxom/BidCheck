@@ -45,6 +45,21 @@ export function getSnapshotSection(sectionId: string): SectionDetail | null {
   return snap.sections?.[sectionId] ?? null;
 }
 
+export function hasSnapshotMedia(mediaId: string): boolean {
+  const snap = getOfflineSnapshot();
+  if (!snap) return false;
+  const blobKey = snap.media_map?.[mediaId];
+  if (blobKey && Boolean(snap.media_blobs?.[blobKey])) {
+    return true;
+  }
+  return Boolean(snap.media_blobs?.[mediaId]);
+}
+
+export function getSnapshotOmittedMediaCount(): number {
+  const snap = getOfflineSnapshot();
+  return snap?.omitted_media_count ?? 0;
+}
+
 export function getSnapshotMediaUrl(mediaId: string): string {
   const snap = getOfflineSnapshot();
   if (!snap) return FALLBACK_MEDIA_SVG;

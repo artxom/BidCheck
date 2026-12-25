@@ -9,7 +9,12 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from backend.agents.scoring_engine import score_single_criterion
+from backend.agents.scoring_engine import (
+    _CERT_ENTITY_RULES,
+    _QUOTED_REF_RE,
+    score_single_criterion,
+    select_vision_media_ids,
+)
 from backend.db import (
     append_message,
     get_project,
@@ -59,6 +64,198 @@ _GENERIC_EXCERPT_WORDS = {
     "材料", "证明", "扫描件", "复印件", "章节", "表格", "响应", "投标", "文件",
     "承诺", "具备", "提供", "完整", "齐全", "清晰", "有效", "情况", "说明",
 }
+_CHECKLIST_ENTITY_RULES: tuple[tuple[re.Pattern[str], list[str]], ...] = (
+    *_CERT_ENTITY_RULES,
+    (re.compile(r"tmmi", re.I), ["TMMI"]),
+    (re.compile(r"软件企业|双软"), ["软件企业", "双软"]),
+    (re.compile(r"营业执照|三证合一"), ["营业执照", "三证合一"]),
+    (re.compile(r"信用中国|失信被执行人|重大税收违法|政府采购严重违法"), ["信用中国", "信用声明", "失信被执行人", "重大税收违法"]),
+    (re.compile(r"完税|纳税"), ["完税证明", "纳税证明", "缴纳税收"]),
+    (re.compile(r"社保|社会保障"), ["社保缴纳证明", "社保证明", "社会保障"]),
+    (re.compile(r"学历|学位"), ["学历", "学位", "毕业证"]),
+    (re.compile(r"履历|简历"), ["履历表", "简历", "拟投入人员情况表", "拟投入人员"]),
+    (re.compile(r"资产负债表"), ["资产负债表"]),
+    (re.compile(r"利润表|损益表"), ["利润表", "损益表"]),
+    (re.compile(r"现金流量表"), ["现金流量表"]),
+    (re.compile(r"审计报告|财务报表"), ["审计报告", "财务报表", "财务审计"]),
+    (re.compile(r"身份证"), ["身份证", "法定代表人身份证明", "授权委托书"]),
+)
+_TITLE_NUM_PREFIX_RE = re.compile(
+    r"^\s*(?:第[一二三四五六七八九十\d]+[条款项章部分]\s*|"
+    r"[（(][一二三四五六七八九十\d]+[)）]\s*|"
+    r"(?!(?:19|20)\d{2}(?:[^\d]|$))\d+(?:\.\d+)+[、.．)）\s]*|"
+    r"(?!(?:19|20)\d{2}(?:[^\d]|$))\d+[、.．)）]\s*|"
+    r"[一二三四五六七八九十]+[、.．]\s*)"
+)
+
+
+def _diversity_title_key(sec: SectionNode) -> str:
+    """Year-aware normalized leaf title so repeated siblings (e.g. 7x 社保缴纳证明) share a key
+    while distinct years (e.g. 2024利润表 vs 2023利润表) stay distinct."""
+    raw = unicodedata.normalize("NFKC", sec.title or "").strip().lower()
+    clean = _TITLE_NUM_PREFIX_RE.sub("", raw).strip() or raw
+    clean = re.sub(r"\s+", "", clean)
+    m_yr = re.search(r"(20\d{2})", unicodedata.normalize("NFKC", sec.breadcrumb or ""))
+    if m_yr and m_yr.group(1) not in clean:
+        return f"{m_yr.group(1)}:{clean}"
+    return clean
+
+
+def _extract_checklist_proof_groups(item: ChecklistItem) -> list[list[str]]:
+    blob = unicodedata.normalize("NFKC", f"{item.title} {item.requirement_text} {' '.join(item.search_keywords)}")
+    groups: list[list[str]] = []
+    seen_primary: set[str] = set()
+    for pat, aliases in _CHECKLIST_ENTITY_RULES:
+        if pat.search(blob):
+            key = aliases[0].lower()
+            if key not in seen_primary:
+                seen_primary.add(key)
+                groups.append(aliases)
+    for m in _QUOTED_REF_RE.finditer(blob):
+        name = m.group(1).strip()
+        if name and name.lower() not in seen_primary:
+            seen_primary.add(name.lower())
+            groups.append([name])
+    return groups
+
+
+def _retrieve_checklist_candidates(
+    item: ChecklistItem,
+    response_ast: DocumentAST,
+    retriever: SectionRetriever,
+    top_k: int = 9,
+    max_per_title: int = 2,
+) -> list[SectionNode]:
+    """Retrieve diverse candidate sections with repeated-sibling cap + proof-entity backfill."""
+    pool = list(
+        retriever.search(
+            f"{item.title} {item.requirement_text}",
+            keywords=item.search_keywords,
+            top_k=max(18, top_k * 2),
+        )
+    )
+    selected: list[SectionNode] = []
+    deferred: list[SectionNode] = []
+    title_counts: dict[str, int] = {}
+
+    for sec in pool:
+        dkey = _diversity_title_key(sec)
+        if title_counts.get(dkey, 0) < max_per_title:
+            selected.append(sec)
+            title_counts[dkey] = title_counts.get(dkey, 0) + 1
+            if len(selected) >= top_k:
+                break
+        else:
+            deferred.append(sec)
+
+    if len(selected) < top_k and deferred:
+        for sec in deferred:
+            selected.append(sec)
+            if len(selected) >= top_k:
+                break
+
+    proof_groups = _extract_checklist_proof_groups(item)
+    if not proof_groups:
+        return selected
+
+    xls_by_id = {x.attachment_id: x for x in response_ast.embedded_spreadsheets}
+
+    def _sec_text_lower(sec: SectionNode) -> str:
+        parts = [sec.breadcrumb, " ".join(sec.paragraphs[:8])]
+        for tb in sec.tables[:4]:
+            parts.append(tb.markdown[:3000])
+        for xid in sec.embedded_spreadsheets[:2]:
+            xobj = xls_by_id.get(xid)
+            if xobj:
+                for sh in xobj.sheets[:2]:
+                    parts.append(sh.markdown[:2000])
+        return unicodedata.normalize("NFKC", " ".join(parts)).lower()
+
+    hit_ids = {s.section_id for s in selected}
+    covered_bcs = [unicodedata.normalize("NFKC", s.breadcrumb).lower() for s in selected]
+    covered_texts = [_sec_text_lower(s) for s in selected]
+    extra_hits: list[SectionNode] = []
+
+    for grp in proof_groups:
+        aliases_low = [a.lower() for a in grp]
+        # Skip only when a selected section's own breadcrumb already represents this proof entity
+        if any(any(a in bc for a in aliases_low) for bc in covered_bcs):
+            continue
+
+        # Look for a dedicated breadcrumb-matching section first so passing mentions in a summary
+        # table (e.g. "| 姓名 | 学历 |" or "具备CMMI5") do not suppress dedicated certificate/scan leaves
+        dedicated_best: SectionNode | None = None
+        for sec in response_ast.sections:
+            if sec.section_id in hit_ids:
+                continue
+            bc_low = unicodedata.normalize("NFKC", sec.breadcrumb).lower()
+            if any(a in bc_low for a in aliases_low):
+                has_content = bool(sec.paragraphs or sec.tables or sec.media_ids or sec.embedded_spreadsheets)
+                if has_content:
+                    dedicated_best = sec
+                    break
+                if dedicated_best is None:
+                    dedicated_best = sec
+
+        if dedicated_best is not None and bool(
+            dedicated_best.paragraphs
+            or dedicated_best.tables
+            or dedicated_best.media_ids
+            or dedicated_best.embedded_spreadsheets
+        ):
+            best: SectionNode | None = dedicated_best
+        elif any(any(a in txt for a in aliases_low) for txt in covered_texts):
+            continue
+        else:
+            best = dedicated_best
+            if best is None:
+                sub_hits = retriever.search(" ".join(grp[:3]), keywords=grp, top_k=2)
+                for sh in sub_hits:
+                    if sh.section_id not in hit_ids and any(a in _sec_text_lower(sh) for a in aliases_low):
+                        best = sh
+                        break
+
+        if best is not None:
+            hit_ids.add(best.section_id)
+            covered_bcs.append(unicodedata.normalize("NFKC", best.breadcrumb).lower())
+            covered_texts.append(_sec_text_lower(best))
+            extra_hits.append(best)
+
+    if not extra_hits:
+        return selected
+
+    # Fit extra proof hits within max_hits without ever evicting newly backfilled proofs or top-2 initial hits
+    max_hits = max(top_k, 10)
+    protected_ids = {eh.section_id for eh in extra_hits}
+    combined = list(selected)
+    for eh in extra_hits:
+        if len(combined) >= max_hits:
+            key_counts: dict[str, int] = {}
+            for s in combined:
+                k = _diversity_title_key(s)
+                key_counts[k] = key_counts.get(k, 0) + 1
+            evict_idx: int | None = None
+            for i in range(len(combined) - 1, 1, -1):
+                if combined[i].section_id in protected_ids:
+                    continue
+                if key_counts.get(_diversity_title_key(combined[i]), 0) > 1:
+                    evict_idx = i
+                    break
+            if evict_idx is None:
+                for i in range(len(combined) - 1, 1, -1):
+                    if combined[i].section_id not in protected_ids:
+                        evict_idx = i
+                        break
+            if evict_idx is None:
+                for i in range(len(combined) - 1, -1, -1):
+                    if combined[i].section_id not in protected_ids:
+                        evict_idx = i
+                        break
+            if evict_idx is not None:
+                combined.pop(evict_idx)
+        if len(combined) < max_hits:
+            combined.append(eh)
+    return combined[:max_hits]
 
 
 @dataclass
@@ -462,16 +659,12 @@ async def _inspect_single_item(
             k in item.title.lower() for k in ("excel", "模板格式", "附件模板")
         )
 
-        candidates = retriever.search(
-            f"{item.title} {item.requirement_text}",
-            keywords=item.search_keywords,
-            top_k=7,
-        )
+        candidates = _retrieve_checklist_candidates(item, response_ast, retriever, top_k=9)
         if is_global_redline and response_ast.sections:
             if response_ast.sections[0] not in candidates:
                 candidates.insert(0, response_ast.sections[0])
 
-        candidates_text = _format_candidate_sections(candidates, det_by_sec, response_ast)
+        candidates_text = _format_candidate_sections(candidates, det_by_sec, response_ast, total_budget=15000)
         global_det_summary = ""
         if is_global_redline and response_ast.deterministic_findings:
             lines = [
@@ -491,10 +684,17 @@ async def _inspect_single_item(
                 )
             global_det_summary += "\n\n【系统确定性招标 Excel 模板格式比对明细】:\n" + "\n".join(tpl_lines)
 
+        doc_file_type = (response_ast.file_type or "docx").lower()
+        doc_type_desc = (
+            "可编辑 Word 草稿（.docx，法定文书通常在导出 PDF 后线下盖章或统一电子签章）"
+            if doc_file_type == "docx"
+            else f"PDF 文档（.{doc_file_type}）"
+        )
         user_prompt = (
             f"【检查项编号】: {item.item_id}\n"
             f"【所属维度】: {CATEGORY_LABELS.get(item.category, item.category)}\n"
             f"【检查项标题】: {item.title}\n"
+            f"【响应文件格式】: {doc_type_desc}\n"
             f"【招标要求详情】: {item.requirement_text}\n"
             f"【招标文件出处】: {item.tender_source or '招标文件要求'}\n"
             f"【是否要求图片/扫描件证明】: {'是' if item.requires_vision else '否'}\n\n"
@@ -555,11 +755,12 @@ async def _inspect_single_item(
         sec_by_id = {s.section_id: s for s in response_ast.sections}
         raw_matched_ids = payload.matched_section_ids
         matched_refs: list[MatchedSectionRef] = []
-        collected_media_ids: list[str] = []
+        matched_secs: list[SectionNode] = []
 
         for sid in raw_matched_ids:
-            if isinstance(sid, str) and sid in sec_by_id:
+            if isinstance(sid, str) and sid in sec_by_id and all(m.section_id != sid for m in matched_refs):
                 s_obj = sec_by_id[sid]
+                matched_secs.append(s_obj)
                 matched_refs.append(
                     MatchedSectionRef(
                         section_id=s_obj.section_id,
@@ -567,11 +768,9 @@ async def _inspect_single_item(
                         page_label=s_obj.page_label,
                     )
                 )
-                collected_media_ids.extend(s_obj.media_ids)
-                for tb in s_obj.tables:
-                    collected_media_ids.extend(tb.media_ids)
 
         # Fallback matched_refs from top candidate if status != missing and LLM forgot section_id
+        media_source_secs: list[SectionNode]
         if not matched_refs and status_raw != "missing" and candidates:
             top_c = candidates[0]
             matched_refs.append(
@@ -581,12 +780,13 @@ async def _inspect_single_item(
                     page_label=top_c.page_label,
                 )
             )
-            for c_sec in candidates[:3]:
-                collected_media_ids.extend(c_sec.media_ids)
-                for tb in c_sec.tables:
-                    collected_media_ids.extend(tb.media_ids)
+            media_source_secs = candidates[:4]
+        else:
+            media_source_secs = matched_secs
 
-        collected_media_ids = list(dict.fromkeys(collected_media_ids))[:12]
+        vision_sample_ids, collected_media_ids, total_media_cnt = select_vision_media_ids(
+            media_source_secs, max_images=5, pool_limit=12
+        )
 
         # Enforce hard deterministic guard: fatal redlines on matched section cannot be marked "passed"
         fatal_guard_reasons: list[str] = []
@@ -622,11 +822,9 @@ async def _inspect_single_item(
         if item.requires_vision and status_raw != "missing":
             if not collected_media_ids:
                 # Check if candidates had images even if parent section_id was matched
-                for c_sec in candidates[:4]:
-                    collected_media_ids.extend(c_sec.media_ids)
-                    for tb in c_sec.tables:
-                        collected_media_ids.extend(tb.media_ids)
-                collected_media_ids = list(dict.fromkeys(collected_media_ids))[:12]
+                vision_sample_ids, collected_media_ids, total_media_cnt = select_vision_media_ids(
+                    candidates[:5], max_images=5, pool_limit=12
+                )
 
             if not collected_media_ids:
                 if status_raw == "passed":
@@ -635,18 +833,23 @@ async def _inspect_single_item(
                 vision_note = "条款要求提供扫描件/图片证明，但对应章节未检测到内嵌图片。"
             elif LLM_GATEWAY.has_configured_key("vision_worker"):
                 jpeg_paths: list[Path] = []
-                for mid in collected_media_ids[:3]:
+                for mid in vision_sample_ids[:5]:
                     jp = await asyncio.to_thread(extract_media_jpeg, response_ast, mid, 1024, 78)
                     if jp and jp.exists():
                         jpeg_paths.append(jp)
 
                 if jpeg_paths:
                     try:
+                        sample_desc = (
+                            f"相关章节共含 {total_media_cnt} 张图，以下已附上全部 {len(jpeg_paths)} 张扫描图进行核验。"
+                            if len(jpeg_paths) >= total_media_cnt
+                            else f"相关章节共含 {total_media_cnt} 张图，以下按首/中/尾均匀抽样附 {len(jpeg_paths)} 张代表性扫描图进行核验。"
+                        )
                         v_prompt = (
                             f"【核验条款】: {item.title}\n"
                             f"【招标要求】: {item.requirement_text}\n"
                             f"【所在章节】: {' / '.join(m.breadcrumb for m in matched_refs[:2])}\n"
-                            f"本章节共含 {len(collected_media_ids)} 张图，以下附前 {len(jpeg_paths)} 张代表性扫描图进行核验。"
+                            f"{sample_desc}"
                         )
                         v_res, v_model, _ = await LLM_GATEWAY.chat_json(
                             project_id=project_id,
@@ -655,7 +858,7 @@ async def _inspect_single_item(
                             user_prompt=v_prompt,
                             image_paths=jpeg_paths,
                             temperature=0.0,
-                            max_tokens=2048,
+                            max_tokens=3072,
                         )
                         v_payload = VisionWorkerResponsePayload.from_raw(v_res)
                         vision_verified = True
@@ -915,6 +1118,7 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
             )
         except asyncio.TimeoutError:
             crit.score_status = "failed"
+            crit.awarded_score = None
             crit.rationale = f"评分执行超时（>{int(WORKER_ITEM_TIMEOUT_SEC)}s），请复检该评分项。"
             EVENT_BUS.record_item_finished(project_id, WORKER_ITEM_TIMEOUT_SEC)
             updated_plan = update_scoring_criterion(project_id, crit)
@@ -922,6 +1126,7 @@ async def execute_inspection_workflow(project_id: str, recheck_only: bool = Fals
                 await EVENT_BUS.emit(project_id, "scoring_plan_updated", updated_plan.model_dump())
         except Exception as sc_exc:
             crit.score_status = "failed"
+            crit.awarded_score = None
             crit.rationale = f"评分执行异常：{str(sc_exc)[:160]}"
             EVENT_BUS.record_item_finished(project_id, 0.1)
             updated_plan = update_scoring_criterion(project_id, crit)

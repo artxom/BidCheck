@@ -388,11 +388,15 @@ async def api_get_response_outline(project_id: str) -> dict[str, Any]:
             "section_id": s.section_id,
             "level": s.level,
             "title": s.title,
+            "number_label": str(getattr(s, "number_label", "") or ""),
             "breadcrumb": s.breadcrumb,
             "page_label": s.page_label,
+            "page_estimated": bool(getattr(s, "page_estimated", False)),
             "char_count": s.char_count,
             "table_count": len(s.tables),
-            "image_count": len(s.media_ids) + sum(len(t.media_ids) for t in s.tables),
+            "image_count": len(
+                list(dict.fromkeys(s.media_ids + [mid for t in s.tables for mid in t.media_ids]))
+            ),
         }
         for s in ast.sections
     ]
@@ -424,9 +428,12 @@ async def api_get_section_detail(project_id: str, section_id: str) -> dict[str, 
             "section_id": sec.section_id,
             "level": sec.level,
             "title": sec.title,
+            "number_label": str(getattr(sec, "number_label", "") or ""),
             "breadcrumb": sec.breadcrumb,
             "page_label": sec.page_label,
+            "page_estimated": bool(getattr(sec, "page_estimated", False)),
             "paragraphs": sec.paragraphs,
+            "paragraph_pages": list(getattr(sec, "paragraph_pages", []) or []),
             "tables": [t.model_dump() for t in sec.tables],
             "embedded_spreadsheets": sec_xls,
             "media_ids": all_imgs,

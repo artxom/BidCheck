@@ -33,10 +33,10 @@ export const App: React.FC = () => {
   const isSnapshot = Boolean(snapshot);
   const { themeMode, resolvedTheme, setThemeMode, toggleLightDark } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= (isSnapshot ? 860 : 980) : true,
+    isSnapshot ? false : typeof window !== 'undefined' ? window.innerWidth >= 980 : true,
   );
-  const [narrowViewport, setNarrowViewport] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 860 : false,
+  const [wideSplitViewport, setWideSplitViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1080 : true,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [setupChecked, setSetupChecked] = useState<boolean>(() => isSnapshot);
@@ -61,6 +61,7 @@ export const App: React.FC = () => {
   );
   const [selectedItem, setSelectedItem] = useState<ChecklistItem | null>(null);
   const [selectedCriterion, setSelectedCriterion] = useState<ScoringCriterionItem | null>(null);
+  const [selectedFinding, setSelectedFinding] = useState<DeterministicFinding | null>(null);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const [outline, setOutline] = useState<OutlineSectionLite[]>(() => snapshot?.outline ?? []);
   const [detFindings, setDetFindings] = useState<DeterministicFinding[]>(
@@ -102,6 +103,7 @@ export const App: React.FC = () => {
       setActiveProject(res.project);
       setSelectedItem(null);
       setSelectedCriterion(null);
+      setSelectedFinding(null);
       setSelectedSectionId(null);
       setInspectorTab(res.project.report ? 'report' : 'live');
       if (res.project.response_doc) {
@@ -196,15 +198,17 @@ export const App: React.FC = () => {
         setSidebarOpen((v) => !v);
       }
     };
-    const threshold = isSnapshot ? 860 : 960;
+    const threshold = 960;
     let prevWide = window.innerWidth >= threshold;
     const onResize = () => {
-      const nowWide = window.innerWidth >= threshold;
-      if (prevWide && !nowWide) {
-        setSidebarOpen(false);
+      if (!isSnapshot) {
+        const nowWide = window.innerWidth >= threshold;
+        if (prevWide && !nowWide) {
+          setSidebarOpen(false);
+        }
+        prevWide = nowWide;
       }
-      prevWide = nowWide;
-      setNarrowViewport(window.innerWidth < 860);
+      setWideSplitViewport(window.innerWidth >= 1080);
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -325,6 +329,7 @@ export const App: React.FC = () => {
     setDetFindings([]);
     setSelectedItem(null);
     setSelectedCriterion(null);
+    setSelectedFinding(null);
     setInspectorTab('live');
   };
 
@@ -477,18 +482,32 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleInspectEvidence = (item: ChecklistItem | null, sectionId?: string) => {
+  const useSplitPane = isSnapshot && wideSplitViewport;
+
+  const handleInspectEvidence = (
+    item: ChecklistItem | null,
+    sectionId?: string,
+    finding?: DeterministicFinding | null,
+  ) => {
     setSelectedCriterion(null);
     setSelectedItem(item);
-    setSelectedSectionId(sectionId || item?.matched_sections[0]?.section_id || null);
-    setInspectorTab('evidence');
+    setSelectedFinding(finding ?? null);
+    setSelectedSectionId(
+      sectionId || item?.matched_sections[0]?.section_id || finding?.section_id || null,
+    );
+    if (!useSplitPane) {
+      setInspectorTab('evidence');
+    }
   };
 
   const handleInspectCriterion = (criterion: ScoringCriterionItem, sectionId?: string) => {
     setSelectedItem(null);
+    setSelectedFinding(null);
     setSelectedCriterion(criterion);
     setSelectedSectionId(sectionId || criterion.matched_sections[0]?.section_id || null);
-    setInspectorTab('evidence');
+    if (!useSplitPane) {
+      setInspectorTab('evidence');
+    }
   };
 
   const handleClearCache = async () => {
@@ -578,7 +597,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="w-screen h-screen flex flex-col bg-[#F4F4F6] dark:bg-[#161618] text-[#1D1D1F] dark:text-[#F5F5F7] overflow-hidden transition-colors duration-150">
+    <div className="w-screen h-screen flex flex-col bg-[#F4F4F6] dark:bg-[#161618] text-[#1D1D1F] dark:text-[#F5F5F7] overflow-hidden transition-colors duration-150 print-flow">
       <TopToolbar
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
@@ -615,10 +634,10 @@ export const App: React.FC = () => {
         {activeProject &&
           (isSnapshot ? (
             <>
-              {sidebarOpen && narrowViewport && (
+              {sidebarOpen && (
                 <div
                   onClick={() => setSidebarOpen(false)}
-                  className="absolute inset-0 bg-black/25 dark:bg-black/50 z-20"
+                  className="absolute inset-0 bg-black/25 dark:bg-black/50 z-20 print-hidden"
                 />
               )}
               {sidebarOpen && (
@@ -638,20 +657,20 @@ export const App: React.FC = () => {
                   onStartRun={() => {}}
                   onCancelTask={() => {}}
                   onSwitchInspectorTab={(tab) => {
-                    setInspectorTab(tab);
-                    if (narrowViewport) setSidebarOpen(false);
+                    if (!(useSplitPane && tab === 'evidence')) {
+                      setInspectorTab(tab);
+                    }
+                    setSidebarOpen(false);
                   }}
+                  onCloseDrawer={() => setSidebarOpen(false)}
                   readOnly
                   exportedAt={snapshot?.exported_at}
-                  className={
-                    narrowViewport
-                      ? 'absolute inset-y-0 left-0 z-30 w-[min(88vw,420px)] shadow-2xl'
-                      : 'w-[42%] max-w-[560px] min-w-[300px] shrink-0'
-                  }
+                  className="absolute inset-y-0 left-0 z-30 w-[min(90vw,420px)] shadow-2xl"
                 />
               )}
               <InspectorPane
                 projectId={activeProject.id}
+                exportedAt={snapshot?.exported_at}
                 activeTab={inspectorTab}
                 onChangeTab={setInspectorTab}
                 checklist={activeProject.checklist}
@@ -662,6 +681,7 @@ export const App: React.FC = () => {
                 isRunning={false}
                 selectedItem={selectedItem}
                 selectedCriterion={selectedCriterion}
+                selectedFinding={selectedFinding}
                 selectedSectionId={selectedSectionId}
                 onToggleItem={() => {}}
                 onInspectEvidence={handleInspectEvidence}
@@ -669,6 +689,7 @@ export const App: React.FC = () => {
                 onSelectSectionId={setSelectedSectionId}
                 readOnly
                 fullWidth
+                splitPane={useSplitPane}
               />
             </>
           ) : (
@@ -705,6 +726,7 @@ export const App: React.FC = () => {
                 isRunning={Boolean(isRunning)}
                 selectedItem={selectedItem}
                 selectedCriterion={selectedCriterion}
+                selectedFinding={selectedFinding}
                 selectedSectionId={selectedSectionId}
                 onToggleItem={handleToggleItem}
                 onInspectEvidence={handleInspectEvidence}
@@ -718,7 +740,7 @@ export const App: React.FC = () => {
       {toastError && (
         <div
           onClick={() => setToastError(null)}
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-full macos-popover text-[12px] font-medium text-[#FF3B30] dark:text-[#FF6961] cursor-pointer max-w-[85vw] truncate"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-full macos-popover text-[12px] font-medium text-[#DC2626] dark:text-[#FF6961] cursor-pointer max-w-[85vw] truncate print-hidden"
         >
           {toastError}
         </div>

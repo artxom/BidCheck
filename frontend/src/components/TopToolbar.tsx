@@ -8,6 +8,7 @@ import {
   Sun,
   Moon,
   Square,
+  Printer,
 } from 'lucide-react';
 import type { ProjectDetail, TelemetrySnapshot } from '../types';
 
@@ -117,41 +118,54 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   const canExportHtml = Boolean(project && (project.report || project.checklist.length > 0));
   const sidebarToggleTitle = readOnly
     ? sidebarOpen
-      ? '收起会话栏 (⌘\\)'
-      : '展开会话栏 (⌘\\)'
+      ? '收起执行记录 (⌘\\)'
+      : '执行记录 (⌘\\)'
     : sidebarOpen
       ? '收起侧栏 (⌘\\)'
       : '展开侧栏 (⌘\\)';
 
+  const projectTitle = project?.name || '标书智检';
+
   return (
-    <header className="h-[44px] shrink-0 macos-toolbar px-3 flex items-center justify-between gap-3 z-30">
-      {/* Left: Sidebar toggle + Project Title */}
+    <header className="h-[44px] shrink-0 macos-toolbar px-3 flex items-center justify-between gap-2 sm:gap-3 z-30 print-hidden select-none">
+      {/* Left: Sidebar/Drawer toggle + Project Title */}
       <div className="flex-1 flex items-center gap-2 min-w-0 overflow-hidden">
         <button
+          type="button"
           onClick={onToggleSidebar}
           title={sidebarToggleTitle}
-          className={`w-7 h-7 rounded-[6px] shrink-0 flex items-center justify-center transition-colors ${
+          aria-label={readOnly ? '执行记录' : sidebarToggleTitle}
+          aria-pressed={sidebarOpen}
+          className={`h-7 ${readOnly ? 'px-1.5 lg:px-2 gap-1.5' : 'w-7'} rounded-[6px] shrink-0 flex items-center justify-center transition-colors ${
             sidebarOpen
-              ? 'text-[#1D1D1F] dark:text-[#F5F5F7] bg-black/[0.05] dark:bg-white/[0.07]'
-              : 'text-[#6E6E73] dark:text-[#98989D] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]'
+              ? 'text-[#1D1D1F] dark:text-[#F5F5F7] bg-black/[0.06] dark:bg-white/[0.09]'
+              : 'text-[#515154] dark:text-[#AEAEB2] hover:bg-black/[0.05] dark:hover:bg-white/[0.07]'
           }`}
         >
-          <PanelLeft className="w-[15px] h-[15px]" />
+          <PanelLeft className="w-[15px] h-[15px] shrink-0" />
+          {readOnly && (
+            <span className="hidden lg:inline text-[11.5px] font-medium whitespace-nowrap">
+              执行记录
+            </span>
+          )}
         </button>
 
         <span className="w-[1px] h-3.5 bg-black/[0.08] dark:bg-white/[0.1] shrink-0" />
 
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate max-w-[280px]">
-            {project?.name || '标书智检'}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          <span
+            title={projectTitle}
+            className="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] truncate min-w-0"
+          >
+            {projectTitle}
           </span>
           {project?.target_lot && (
-            <span className="hidden sm:inline-flex px-1.5 py-[1px] text-[10.5px] font-semibold rounded-[5px] bg-[#007AFF]/10 dark:bg-[#0A84FF]/18 text-[#007AFF] dark:text-[#409CFF] shrink-0">
+            <span className="hidden sm:inline-flex px-1.5 py-[1px] text-[10.5px] font-semibold rounded-[5px] bg-[#007AFF]/10 dark:bg-[#0A84FF]/18 text-[#005FCC] dark:text-[#409CFF] shrink-0">
               {project.target_lot}标段
             </span>
           )}
           {readOnly && (
-            <span className="hidden md:inline-flex px-1.5 py-[1px] text-[10.5px] font-medium rounded-[5px] bg-black/[0.05] dark:bg-white/[0.08] text-[#6E6E73] dark:text-[#98989D] shrink-0">
+            <span className="hidden md:inline-flex px-1.5 py-[1px] text-[10.5px] font-medium rounded-[5px] bg-black/[0.05] dark:bg-white/[0.08] text-[#515154] dark:text-[#AEAEB2] shrink-0">
               离线报告
             </span>
           )}
@@ -162,9 +176,26 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       {telemetry && (
         <div className="shrink-0 flex items-center gap-1.5">
           <div className="relative" ref={popRef}>
+            {/* Narrow-viewport compact trigger in offline mode only (keeps project title legible on <=640px) */}
+            {readOnly && (
+              <button
+                type="button"
+                onClick={() => setShowTelemetryPopover((v) => !v)}
+                aria-label="模型用量与执行遥测"
+                title="模型用量与执行遥测"
+                className="sm:hidden w-7 h-7 rounded-full macos-capsule flex items-center justify-center text-[#007AFF] dark:text-[#409CFF] transition-all active:scale-95"
+              >
+                <Activity className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* Full Activity Capsule: always visible in online mode, sm+ in offline mode */}
             <button
+              type="button"
               onClick={() => setShowTelemetryPopover((v) => !v)}
-              className="h-[28px] px-3 rounded-full macos-capsule flex items-center gap-2.5 text-[11.5px] text-[#1D1D1F] dark:text-[#E5E5EA] tabular-nums transition-all active:scale-[0.99]"
+              aria-label="查看模型用量与执行进度"
+              aria-expanded={showTelemetryPopover}
+              className={`${readOnly ? 'hidden sm:flex' : 'flex'} h-[28px] px-3 rounded-full macos-capsule items-center gap-2.5 text-[11.5px] text-[#1D1D1F] dark:text-[#E5E5EA] tabular-nums transition-all active:scale-[0.99]`}
             >
               <span className="flex items-center gap-1.5 font-medium">
                 <span className={`w-[7px] h-[7px] rounded-full ${dotColor}`} />
@@ -181,7 +212,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                         style={{ width: `${Math.min(100, telemetry.progress_pct)}%` }}
                       />
                     </div>
-                    <span className="text-[11px] text-[#6E6E73] dark:text-[#98989D]">
+                    <span className="text-[11px] text-[#515154] dark:text-[#AEAEB2]">
                       {telemetry.progress_pct.toFixed(0)}%
                     </span>
                   </div>
@@ -191,14 +222,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               {isBusy && telemetry.eta_seconds !== null && telemetry.eta_seconds > 0 ? (
                 <>
                   <span className="w-[1px] h-3 bg-black/[0.1] dark:bg-white/[0.12]" />
-                  <span className="text-[11px] text-[#6E6E73] dark:text-[#98989D]">
+                  <span className="text-[11px] text-[#515154] dark:text-[#AEAEB2]">
                     -{formatDuration(telemetry.eta_seconds)}
                   </span>
                 </>
               ) : isBusy ? (
                 <>
                   <span className="w-[1px] h-3 bg-black/[0.1] dark:bg-white/[0.12]" />
-                  <span className="text-[11px] text-[#6E6E73] dark:text-[#98989D]">
+                  <span className="text-[11px] text-[#515154] dark:text-[#AEAEB2]">
                     {formatDuration(telemetry.elapsed_seconds)}
                   </span>
                 </>
@@ -207,7 +238,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 telemetry.estimated_plan_seconds > 0 && (
                   <>
                     <span className="w-[1px] h-3 bg-black/[0.1] dark:bg-white/[0.12]" />
-                    <span className="text-[11px] text-[#6E6E73] dark:text-[#98989D]">
+                    <span className="text-[11px] text-[#515154] dark:text-[#AEAEB2]">
                       ~{formatDuration(telemetry.estimated_plan_seconds)}
                     </span>
                   </>
@@ -218,7 +249,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <span className="text-[11px] text-[#515154] dark:text-[#AEAEB2] flex items-center gap-1">
                 <Activity className="w-3 h-3 text-[#007AFF] dark:text-[#0A84FF]" />
                 <span>{formatTokens(telemetry.total_tokens)}</span>
-                <span className="text-[#8E8E93] dark:text-[#636366]">·</span>
+                <span className="text-[#6E6E73] dark:text-[#636366]">·</span>
                 <span>{formatCost(telemetry.estimated_cost)}</span>
                 {activeCallSum > 0 && (
                   <span className="ml-0.5 px-1.5 py-[0.5px] rounded-full bg-[#007AFF] dark:bg-[#0A84FF] text-white text-[10px] font-medium">
@@ -239,27 +270,29 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
                 <div className="grid grid-cols-3 gap-2 mb-2.5 tabular-nums">
                   <div className="macos-well rounded-[8px] p-2">
-                    <div className="text-[10px] text-[#8E8E93] dark:text-[#8E8E93]">输入</div>
+                    <div className="text-[10px] text-[#6E6E73] dark:text-[#98989D]">输入</div>
                     <div className="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] mt-0.5">
                       {formatTokens(telemetry.prompt_tokens)}
                     </div>
                   </div>
                   <div className="macos-well rounded-[8px] p-2">
-                    <div className="text-[10px] text-[#8E8E93] dark:text-[#8E8E93]">输出</div>
+                    <div className="text-[10px] text-[#6E6E73] dark:text-[#98989D]">输出</div>
                     <div className="text-[13px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7] mt-0.5">
                       {formatTokens(telemetry.completion_tokens)}
                     </div>
                   </div>
                   <div className="macos-well rounded-[8px] p-2">
-                    <div className="text-[10px] text-[#8E8E93] dark:text-[#8E8E93]">费用</div>
-                    <div className="text-[13px] font-semibold text-[#007AFF] dark:text-[#409CFF] mt-0.5">
+                    <div className="text-[10px] text-[#6E6E73] dark:text-[#98989D]">费用</div>
+                    <div className="text-[13px] font-semibold text-[#005FCC] dark:text-[#409CFF] mt-0.5">
                       ¥{telemetry.estimated_cost.toFixed(4)}
                     </div>
                   </div>
                 </div>
 
                 {telemetry.active_models.length === 0 ? (
-                  <div className="text-center py-2.5 text-[#8E8E93] text-[11.5px]">暂无记录</div>
+                  <div className="text-center py-2.5 text-[#6E6E73] dark:text-[#98989D] text-[11.5px]">
+                    暂无记录
+                  </div>
                 ) : (
                   <div className="space-y-1.5">
                     {telemetry.active_models.map((m) => (
@@ -280,13 +313,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                               {m.role_label}
                             </span>
                           </div>
-                          <div className="text-[10.5px] text-[#8E8E93] font-mono truncate">{m.model}</div>
+                          <div className="text-[10.5px] text-[#6E6E73] dark:text-[#98989D] font-mono truncate">
+                            {m.model}
+                          </div>
                         </div>
                         <div className="text-right shrink-0 ml-2">
                           <div className="text-[11px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
                             {formatTokens(m.total_tokens)} · {m.total_calls}次
                           </div>
-                          <div className="text-[10px] text-[#8E8E93]">
+                          <div className="text-[10px] text-[#6E6E73] dark:text-[#98989D]">
                             {m.active_calls > 0 ? `并发 ${m.active_calls}` : `¥${m.cost.toFixed(4)}`}
                           </div>
                         </div>
@@ -296,7 +331,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 )}
 
                 {telemetry.estimated_plan_tokens > 0 && (
-                  <div className="mt-2.5 pt-2 border-t border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between text-[11px] text-[#8E8E93] tabular-nums">
+                  <div className="mt-2.5 pt-2 border-t border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between text-[11px] text-[#6E6E73] dark:text-[#98989D] tabular-nums">
                     <span>计划预估</span>
                     <span>
                       ~{formatTokens(telemetry.estimated_plan_tokens)} · ~
@@ -310,9 +345,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
           {!readOnly && isBusy && onCancelTask && (
             <button
+              type="button"
               onClick={onCancelTask}
               title="停止当前任务"
-              className="w-6 h-6 rounded-full macos-btn-secondary text-[#FF3B30] dark:text-[#FF453A] flex items-center justify-center transition-all active:scale-95"
+              aria-label="停止当前任务"
+              className="w-6 h-6 rounded-full macos-btn-secondary text-[#DC2626] dark:text-[#FF6961] flex items-center justify-center transition-all active:scale-95"
             >
               <Square className="w-2.5 h-2.5 fill-current" />
             </button>
@@ -320,14 +357,28 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
       )}
 
-      {/* Right: Export + Appearance + Settings */}
-      <div className="sm:flex-1 flex items-center justify-end gap-1.5 shrink-0">
+      {/* Right: Export / Print + Appearance + Settings */}
+      <div className="flex items-center justify-end gap-1.5 shrink-0">
+        {readOnly && (
+          <button
+            type="button"
+            onClick={() => window.print()}
+            title="打印或另存为 PDF"
+            aria-label="打印报告"
+            className="h-[27px] px-2 sm:px-2.5 rounded-[6px] macos-btn-secondary text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] flex items-center gap-1.5 transition-all active:scale-[0.98]"
+          >
+            <Printer className="w-3.5 h-3.5 text-[#515154] dark:text-[#AEAEB2]" />
+            <span className="hidden sm:inline">打印</span>
+          </button>
+        )}
+
         {!readOnly && project && canExportHtml && (
           <button
             type="button"
             disabled={exportingHtml}
             onClick={onExportHtml}
             title="导出可交互静态 HTML 报告"
+            aria-label="导出报告"
             className="h-[27px] px-2.5 rounded-[6px] macos-btn-secondary text-[11.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7] flex items-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-60"
           >
             {exportingHtml ? (
@@ -345,8 +396,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         )}
 
         <button
+          type="button"
           onClick={onToggleTheme}
           title={resolvedTheme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+          aria-label={resolvedTheme === 'dark' ? '切换浅色外观' : '切换深色外观'}
           className="w-7 h-7 rounded-[6px] text-[#515154] dark:text-[#AEAEB2] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] active:scale-[0.96] flex items-center justify-center transition-all"
         >
           {resolvedTheme === 'dark' ? (
@@ -358,8 +411,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         {!readOnly && (
           <button
+            type="button"
             onClick={onOpenSettings}
             title="设置 (⌘,)"
+            aria-label="设置"
             className="w-7 h-7 rounded-[6px] text-[#515154] dark:text-[#AEAEB2] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] active:scale-[0.96] flex items-center justify-center transition-all"
           >
             <SlidersHorizontal className="w-[15px] h-[15px]" />

@@ -132,6 +132,53 @@ def _build_prioritized_fallback_risks_and_actions(
     return deduplicate_findings(raw_risks, limit=8), deduplicate_findings(raw_actions, limit=8)
 
 
+def _is_global_redline_item(item: ChecklistItem) -> bool:
+    return item.category == "format_redline" and any(
+        k in item.title
+        for k in ("全局形式红线", "封面完整性", "封面与留空", "防串标", "一致性与防串标")
+    )
+
+
+def _is_template_format_item(item: ChecklistItem) -> bool:
+    return item.category == "format_redline" and any(
+        k in item.title.lower() for k in ("excel", "模板格式", "附件模板")
+    )
+
+
+def _compute_deduped_fatal_count(
+    enabled_items: list[ChecklistItem],
+    det_findings: list[DeterministicFinding],
+) -> tuple[int, int, int]:
+    """Return (deduped_fatal_count, checklist_fatal_count, det_fatal_count) without double-counting
+    deterministic fatal findings already represented by a failed fatal checklist item or global_redline guard."""
+    fatal_checklist = [
+        it
+        for it in enabled_items
+        if it.risk_level == "fatal"
+        and (it.compliance_status in ("partial", "missing") or it.run_status == "failed")
+    ]
+    det_fatals = [d for d in det_findings if d.severity == "fatal"]
+
+    non_global_fatals = [it for it in fatal_checklist if not _is_global_redline_item(it)]
+    global_fatals = [it for it in fatal_checklist if _is_global_redline_item(it)]
+
+    linked_sec_ids = {m.section_id for it in non_global_fatals for m in it.matched_sections if m.section_id}
+    has_tpl_fatal = any(_is_template_format_item(it) for it in non_global_fatals)
+
+    unlinked_det_fatals = [
+        d
+        for d in det_fatals
+        if not (d.section_id and d.section_id in linked_sec_ids)
+        and not (has_tpl_fatal and d.rule_type == "template_format_mismatch")
+    ]
+
+    if global_fatals:
+        deduped = len(non_global_fatals) + max(len(global_fatals), len(unlinked_det_fatals))
+    else:
+        deduped = len(non_global_fatals) + len(unlinked_det_fatals)
+    return deduped, len(fatal_checklist), len(det_fatals)
+
+
 async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> InspectionReport | None:
     proj = get_project(project_id)
     if not proj:
@@ -149,12 +196,9 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
     missing = sum(1 for it in enabled_items if it.compliance_status == "missing")
     unresolved = total - passed
 
-    fatal_issues = sum(
-        1
-        for it in enabled_items
-        if it.risk_level == "fatal"
-        and (it.compliance_status in ("partial", "missing") or it.run_status == "failed")
-    ) + sum(1 for d in response_ast.deterministic_findings if d.severity == "fatal")
+    fatal_issues, chk_fatal_cnt, det_fatal_cnt = _compute_deduped_fatal_count(
+        enabled_items, response_ast.deterministic_findings
+    )
 
     score_issues = sum(
         1
@@ -167,7 +211,8 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         for it in enabled_items
         if it.risk_level == "minor"
         and (it.compliance_status in ("partial", "missing") or it.run_status == "failed")
-    ) + sum(1 for d in response_ast.deterministic_findings if d.severity == "warning")
+    )
+    det_warning_count = sum(1 for d in response_ast.deterministic_findings if d.severity == "warning")
 
     cat_stats: list[CategoryStat] = []
     for cat_key, cat_label in CATEGORY_LABELS.items():
@@ -245,8 +290,23 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
             for d in scoring_summary.dimension_summaries
         ]
         ded_lines = [f"  - {x}" for x in scoring_summary.top_deductions[:5]]
+        incomplete_warn = ""
+        if not scoring_summary.is_complete or scoring_summary.failed_criteria > 0:
+            failed_titles = [
+                f"{c.criterion_id} {c.title}（满分{c.max_score:g}分）"
+                for c in (proj.scoring_plan.criteria if proj.scoring_plan else [])
+                if c.enabled and c.score_status == "failed"
+            ]
+            incomplete_warn = (
+                f"- 【严重提示：评分不完整（is_complete=False）】有 {scoring_summary.failed_criteria} 项评分因模型调用异常/超时未能完成"
+                f"（涉及加权满分 {scoring_summary.failed_weighted_max:g} 分：{('、'.join(failed_titles[:6])) or '详见评分明细'}）。\n"
+                f"- 已实际客观评分部分：{scoring_summary.evaluated_score:g} / {scoring_summary.evaluated_max_score:g} 分"
+                f"（得分率 {scoring_summary.evaluated_rate_pct:g}%）。\n"
+                f"- 【严禁错误归因】：请如实说明有 {scoring_summary.failed_criteria} 项因执行异常未评分，严禁将未评/异常项归咎于投标文件方案薄弱或缺失！\n"
+            )
         scoring_block = (
             f"\n\n【模拟评分汇总（来源：{scoring_summary.source_label}）】:\n"
+            f"{incomplete_warn}"
             f"- 最终综合评分：{scoring_summary.final_score:g} / {scoring_summary.final_max_score:g}（{scoring_summary.grade_label}）\n"
             f"- 技术标得分：{scoring_summary.technical_score:g} / {scoring_summary.technical_max_score:g}（加权折算 {scoring_summary.technical_weighted_score:g} / {scoring_summary.technical_weighted_max:g}）\n"
             f"- 总评分表分维汇总:\n" + "\n".join(dim_lines) + "\n"
@@ -257,7 +317,8 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         f"项目名称：{proj.name}\n"
         f"目标标段：{proj.target_lot or '全标段'}\n"
         f"统计概览：共检查 {total} 项，已响应 {passed} 项，待补充/存疑 {partial} 项，未响应 {missing} 项；"
-        f"其中废标红线风险点 {fatal_issues} 处，评分扣分风险 {score_issues} 处，形式瑕疵 {minor_issues} 处。\n\n"
+        f"其中废标红线风险点 {fatal_issues} 处（清单红线项 {chk_fatal_cnt} 项、确定性致命预警 {det_fatal_cnt} 处，去重后 {fatal_issues} 处），"
+        f"评分扣分风险 {score_issues} 处，形式瑕疵 {minor_issues} 处，确定性形式预警 {det_warning_count} 处。\n\n"
         f"【逐项检查明细】:\n" + "\n".join(item_lines) + "\n\n"
         f"【内置确定性形式扫描发现】:\n" + ("\n".join(det_lines) if det_lines else "无异常")
         + ("\n\n【招标 Excel 附件模板格式比对】:\n" + "\n".join(tpl_lines) if tpl_lines else "")
@@ -273,7 +334,7 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
         if fatal_issues > 0
         else (
             "needs_fix"
-            if (partial + missing + unresolved + score_issues + minor_issues + template_mismatches) > 0
+            if (partial + missing + unresolved + score_issues + minor_issues + det_warning_count + template_mismatches) > 0
             else "ready"
         )
     )
@@ -292,10 +353,16 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
     verdict = default_verdict
     verdict_label = default_label
     readiness_score = default_score
+    scoring_fail_clause = (
+        f"，另有 {scoring_summary.failed_criteria} 项评分因执行异常未完成（涉及加权 {scoring_summary.failed_weighted_max:g} 分，建议复检）"
+        if (scoring_summary and scoring_summary.failed_criteria > 0)
+        else ""
+    )
     exec_summary = (
         f"本次共核查 {total} 项要求：通过 {passed} 项，待补充 {partial} 项，未响应 {missing} 项"
         f"{f'，引用未核实 {unverified_cnt} 项' if unverified_cnt else ''}"
-        f"{f'，形式预警 {len(response_ast.deterministic_findings)} 处' if response_ast.deterministic_findings else ''}。"
+        f"{f'，形式预警 {len(response_ast.deterministic_findings)} 处' if response_ast.deterministic_findings else ''}"
+        f"{scoring_fail_clause}。"
     )
     key_risks, priority_actions = _build_prioritized_fallback_risks_and_actions(
         enabled_items, response_ast.deterministic_findings, response_ast
@@ -309,7 +376,7 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
                 system_prompt=REPORT_ASSEMBLER_SYSTEM_PROMPT,
                 user_prompt=assembler_input,
                 temperature=0.0,
-                max_tokens=6144,
+                max_tokens=8192,
             )
             rep_payload = ReportAssemblerResponsePayload.from_raw(rep_json)
             verdict_overridden = False
@@ -318,7 +385,7 @@ async def assemble_final_report(project_id: str, response_ast: DocumentAST) -> I
                 if fatal_issues > 0 and v_raw != "high_risk":
                     verdict = "high_risk"
                     verdict_overridden = True
-                elif (unresolved > 0 or minor_issues > 0 or template_mismatches > 0) and v_raw == "ready":
+                elif (unresolved > 0 or minor_issues > 0 or det_warning_count > 0 or template_mismatches > 0) and v_raw == "ready":
                     verdict = "needs_fix"
                     verdict_overridden = True
                 else:

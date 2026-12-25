@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal, ROUND_HALF_UP
 import re
 import time
 import unicodedata
@@ -20,6 +21,8 @@ from backend.parsers.excel_parser import detect_effective_headers
 from backend.parsers.indexer import (
     SectionRetriever,
     build_lot_excluded_section_ids,
+    build_tender_digest,
+    extract_lot_codes_from_text,
     extract_media_jpeg,
 )
 from backend.parsers.models import (
@@ -42,14 +45,26 @@ from backend.schemas import (
 SCORING_SECTION_HINTS = (
     "评标方法",
     "评标办法",
+    "评标标准",
+    "评标细则",
     "评分标准",
     "评分办法",
     "评分表",
     "评分细则",
+    "评分因素",
     "评定方法",
+    "评定标准",
+    "评定细则",
+    "评审方法",
     "评审标准",
     "评审办法",
+    "评审细则",
+    "评价标准",
+    "磋商评审",
+    "磋商评定",
     "综合评分",
+    "综合评分法",
+    "综合评定",
     "打分标准",
     "打分表",
     "权重",
@@ -57,6 +72,11 @@ SCORING_SECTION_HINTS = (
 SCORING_VALUE_COL_HINTS = ("分值", "分数", "权重", "满分", "最高分", "配分", "得分", "占比")
 SCORING_CRIT_COL_HINTS = ("评分", "评审", "打分", "指标", "标准", "细则", "维度", "评标", "考核", "评价")
 TEMPLATE_NON_SCORING_HDRS = ("单价", "合价", "总价", "数量", "税率", "偏离", "规格", "型号")
+_POINT_TOKEN_RE = r"\d+(?:\.\d+)?\s*分(?![钟贝秒辨析配割类组布享别支期批级层散离解包标段行部项之公母叉界歧裂担工摊流发成红毫])"
+_POINT_RULE_RE = re.compile(
+    rf"(?:(?:最高|满分|最多|每项|每个|每份|每提供|每满足|得分|分档|加分|扣分|加|扣|计|得|[一二三四五]档)\s*[^。；;，,、\n]{{0,14}}?{_POINT_TOKEN_RE}"
+    rf"|{_POINT_TOKEN_RE}\s*[^。；;，,、\n]{{0,10}}?(?:最高|满分|最多|每项|每个|每份|得分|分档|封顶|为止|计分))"
+)
 
 PRICE_HINTS = ("报价", "价格", "投标总价", "竞标报价", "费用", "经济标")
 POC_HINTS = ("poc", "现场演示", "系统演示", "实操测试", "原型演示", "答辩", "演示测试")
@@ -462,28 +482,24 @@ def extract_tender_scoring_candidates(
     target_lot: str | None = None,
 ) -> tuple[str, bool, list[dict[str, Any]]]:
     """Extract scoring sections, tables, and embedded scoring Excels from tender_ast (lot-filtered)."""
-    other_lot_prefixes: set[str] = set()
-    if target_lot and tender_ast.detected_lots:
-        for ld in tender_ast.detected_lots:
-            m = re.match(r"^([A-Z0-9]+)标段", ld)
-            if m and m.group(1).upper() != target_lot.upper():
-                other_lot_prefixes.add(f"{m.group(1).upper()}标段")
-                other_lot_prefixes.add(f"标段{m.group(1).upper()}")
+    excluded_ids = build_lot_excluded_section_ids(tender_ast, target_lot, skip_contract=True)
+    tgt_lot_upper = (target_lot or "").strip().upper()
 
     chunks: list[str] = []
     det_groups: list[tuple[str, list[dict[str, Any]]]] = []  # (lot_code, rows) per source table/sheet
     xls_by_id = {x.attachment_id: x for x in tender_ast.embedded_spreadsheets}
 
     def _lot_code_of(text: str) -> str:
-        m_lot = re.search(r"(?:^|[^A-Za-z0-9])([A-Z0-9])\s*标段|标段\s*([A-Z0-9])(?![A-Za-z0-9])", text or "")
-        if not m_lot:
+        found = extract_lot_codes_from_text(text)
+        if not found:
             return ""
-        return (m_lot.group(1) or m_lot.group(2) or "").upper()
+        if len(found) == 1:
+            return found[0]
+        # Shared multi-lot section (e.g. "A/B/E标段综合评分表"): tag as target_lot if covered, else lot-agnostic
+        return tgt_lot_upper if (tgt_lot_upper and tgt_lot_upper in found) else ""
 
     for sec in tender_ast.sections:
-        if other_lot_prefixes and any(op in sec.breadcrumb for op in other_lot_prefixes):
-            continue
-        if "第五章" in sec.breadcrumb and "合同" in sec.breadcrumb:
+        if sec.section_id in excluded_ids:
             continue
 
         sec_matches = any(h in sec.breadcrumb for h in SCORING_SECTION_HINTS)
@@ -500,6 +516,16 @@ def extract_tender_scoring_candidates(
                 and any(k in hdr_blob for k in SCORING_CRIT_COL_HINTS)
             ):
                 table_matches = True
+            elif not any(k in hdr_blob for k in TEMPLATE_NON_SCORING_HDRS):
+                cell_blob = _norm_num_text(tbl.markdown or " ".join(" ".join(r) for r in tbl.rows))
+                if len(_POINT_RULE_RE.findall(cell_blob)) >= 2:
+                    table_matches = True
+
+        prose_matches = False
+        if not sec_matches and not table_matches and sec.paragraphs:
+            para_blob = _norm_num_text("\n".join(sec.paragraphs[:60]))
+            if "违约金" not in para_blob and len(_POINT_RULE_RE.findall(para_blob)) >= 2:
+                prose_matches = True
 
         matched_xls_ids: set[str] = set()
         for xid in sec.embedded_spreadsheets:
@@ -520,15 +546,20 @@ def extract_tender_scoring_candidates(
                     for c in r
                     if c.strip()
                 )
-                if any(h in sh_banner_blob for h in SCORING_SECTION_HINTS) or (
-                    any(k in sh_hdr_blob for k in SCORING_VALUE_COL_HINTS)
-                    and any(k in sh_hdr_blob for k in SCORING_CRIT_COL_HINTS)
+                sh_cell_blob = _norm_num_text(sh.markdown or " ".join(" ".join(r) for r in sh.rows[:40]))
+                if (
+                    any(h in sh_banner_blob for h in SCORING_SECTION_HINTS)
+                    or (
+                        any(k in sh_hdr_blob for k in SCORING_VALUE_COL_HINTS)
+                        and any(k in sh_hdr_blob for k in SCORING_CRIT_COL_HINTS)
+                    )
+                    or len(_POINT_RULE_RE.findall(sh_cell_blob)) >= 2
                 ):
                     matched_xls_ids.add(xid)
                     break
 
         xls_matches = bool(matched_xls_ids)
-        if not (sec_matches or table_matches or xls_matches):
+        if not (sec_matches or table_matches or prose_matches or xls_matches):
             continue
 
         sec_lines = [f"\n### [{sec.section_id} | {sec.page_label}] {sec.breadcrumb}"]
@@ -565,10 +596,16 @@ def extract_tender_scoring_candidates(
     det_rows = _dedupe_scoring_row_groups(det_groups, target_lot)
 
     formatted = "\n".join(chunks)[:26000]
+    norm_formatted = _norm_num_text(formatted)
     has_explicit = bool(det_rows) or bool(
         formatted
-        and re.search(r"(分值|权重|评分标准|评分细则|满分为?\s*\d+)", formatted)
-        and re.search(r"\d+\s*(分|%)", formatted)
+        and (
+            (
+                re.search(r"(分值|权重|评分|评审|评定|评标|评价|打分|满分|最高|每项|分档)", norm_formatted)
+                and re.search(_POINT_TOKEN_RE + r"|\d+(?:\.\d+)?\s*%", norm_formatted)
+            )
+            or len(_POINT_RULE_RE.findall(norm_formatted)) >= 2
+        )
     )
     return formatted, has_explicit, det_rows
 
@@ -1581,9 +1618,12 @@ async def build_scoring_plan(
     if not LLM_GATEWAY.has_configured_key("master"):
         return fallback_plan
 
-    # Build concise overview of tender procurement needs (for Tier 3 synthesis if no scoring table exists)
+    # Build lot-filtered overview of tender procurement needs (for Tier 2/3 extraction & synthesis)
+    excluded_outline_ids = build_lot_excluded_section_ids(tender_ast, target_lot, skip_contract=True)
     req_outline = "\n".join(
-        f"- [{s.page_label}] {s.breadcrumb}" for s in tender_ast.sections[:80] if s.level <= 3
+        f"- [{s.page_label}] {s.breadcrumb}"
+        for s in tender_ast.sections
+        if s.section_id not in excluded_outline_ids and s.level <= 3
     )[:4500]
     if has_explicit:
         user_prompt = (
@@ -1594,18 +1634,15 @@ async def build_scoring_plan(
             f"【招标文件章节概览】:\n{req_outline}"
         )
     else:
-        # Include top content snippets from tender so industry-convention table matches the exact domain!
-        req_snippets: list[str] = []
-        for s in tender_ast.sections[:40]:
-            if s.paragraphs:
-                req_snippets.append(f"### {s.breadcrumb}\n" + "\n".join(s.paragraphs[:12])[:900])
-        tender_brief = "\n\n".join(req_snippets)[:12000]
+        # Pass full lot-filtered digest (including tables & embedded spreadsheets!) so real tender rubrics are never missed
+        tender_brief = await asyncio.to_thread(build_tender_digest, tender_ast, target_lot)
+        tender_brief = tender_brief[:18000]
         user_prompt = (
-            f"【任务模式】: auto（未在招标文件中检测到明确分值评分表；请核实下方内容，若确无明确评分表，请按行业惯例构思一套专业加权总评分表与技术评分表，设 source='industry_convention'）\n"
+            f"【任务模式】: auto（规则未自动定位到结构化评分表；请优先仔细核查下方招标文件摘录（含表格与内嵌附件）中是否存在明确评分标准/分值细则，若有则忠实提取并设 source='tender_extracted'；仅在确无明确评分表时，再按行业惯例构思一套专业加权总评分表与技术评分表并设 source='industry_convention'）\n"
             f"【项目名称】: {tender_ast.metadata.get('project_name') or tender_ast.filename}\n"
             f"【目标标段】: {target_lot or '不区分标段'}\n\n"
             f"【招标文件章节概览】:\n{req_outline}\n\n"
-            f"【招标文件需求摘录】:\n{tender_brief}"
+            f"【招标文件正文、表格与内嵌附件摘录（已过滤非目标标段）】:\n{tender_brief}"
         )
 
     try:
@@ -1893,11 +1930,114 @@ def _collect_media_round_robin(sections: list[SectionNode], limit: int = 12) -> 
     return out
 
 
+def _sample_evenly(items: list[str], count: int) -> list[str]:
+    """Sample `count` items evenly across `items` covering first, evenly-spaced middle, and last."""
+    n = len(items)
+    if count <= 0 or n == 0:
+        return []
+    if n <= count:
+        return list(items)
+    if count == 1:
+        return [items[0]]
+    chosen: list[str] = []
+    used: set[int] = set()
+    for i in range(count):
+        idx = round(i * (n - 1) / (count - 1))
+        if idx not in used:
+            used.add(idx)
+            chosen.append(items[idx])
+    return chosen
+
+
+def select_vision_media_ids(
+    sections: list[SectionNode],
+    max_images: int = 5,
+    pool_limit: int = 12,
+) -> tuple[list[str], list[str], int]:
+    """Select representative image IDs across matched sections for Vision VLM + Evidence gallery.
+
+    Uses round-robin slot allocation across matched sections, and when a section has more images
+    than its allocated slots (e.g. 25 monthly tax/social-security scans), samples evenly across the
+    entire sequence (first, middle, last) so multi-month proofs are never blind past early pages.
+    Returns (vision_sample_ids, collected_media_ids, total_unique_images).
+    """
+    per_sec: list[list[str]] = []
+    seen_all: set[str] = set()
+    for s_obj in sections:
+        raw_imgs = list(dict.fromkeys(s_obj.media_ids + [m for tb in s_obj.tables for m in tb.media_ids]))
+        dedup_imgs = [m for m in raw_imgs if m not in seen_all]
+        if dedup_imgs:
+            per_sec.append(dedup_imgs)
+            seen_all.update(dedup_imgs)
+
+    total_unique = len(seen_all)
+    if total_unique == 0:
+        return [], [], 0
+
+    budget = min(max_images, total_unique)
+    slots = [0] * len(per_sec)
+    rem = budget
+    while rem > 0:
+        progressed = False
+        for i, imgs in enumerate(per_sec):
+            if slots[i] < len(imgs):
+                slots[i] += 1
+                rem -= 1
+                progressed = True
+                if rem == 0:
+                    break
+        if not progressed:
+            break
+
+    sampled_per_sec = [_sample_evenly(imgs, slots[i]) for i, imgs in enumerate(per_sec) if slots[i] > 0]
+    vision_ids: list[str] = []
+    idx = 0
+    while len(vision_ids) < budget and sampled_per_sec:
+        progressed = False
+        for s_list in sampled_per_sec:
+            if idx < len(s_list):
+                vision_ids.append(s_list[idx])
+                progressed = True
+                if len(vision_ids) >= budget:
+                    break
+        if not progressed:
+            break
+        idx += 1
+
+    rr_fill = _collect_media_round_robin(sections, limit=max(pool_limit, budget) * 2)
+    collected: list[str] = list(vision_ids)
+    col_seen = set(collected)
+    for mid in rr_fill:
+        if len(collected) >= pool_limit:
+            break
+        if mid not in col_seen:
+            col_seen.add(mid)
+            collected.append(mid)
+    return vision_ids, collected, total_unique
+
+
 def _get_tender_scoring_section_ids(tender_ast: DocumentAST) -> set[str]:
     """Identify pure scoring-rubric sections (e.g. 第二章 评标方法) so requirement chapters rank above them."""
     scoring_ids: set[str] = set()
+    rubric_headings = (
+        "评标方法",
+        "评标办法",
+        "评标标准",
+        "评定方法",
+        "评定标准",
+        "评审方法",
+        "评审标准",
+        "评审办法",
+        "评分标准",
+        "评分办法",
+        "评分细则",
+        "评分表",
+        "磋商评审",
+        "磋商评定",
+        "综合评分法",
+    )
     for sec in tender_ast.sections:
-        if any(h in sec.breadcrumb for h in ("评标方法", "评标办法", "评定方法", "评分标准", "评分细则")):
+        if any(h in sec.breadcrumb for h in rubric_headings):
             scoring_ids.add(sec.section_id)
     return scoring_ids
 
@@ -1996,7 +2136,7 @@ async def score_single_criterion(
             system_prompt=SCORING_WORKER_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             temperature=0.1,
-            max_tokens=2048,
+            max_tokens=4096,
         )
 
         # Check if response follows scoring schema (graceful fallback for legacy test mocks)
@@ -2039,6 +2179,7 @@ async def score_single_criterion(
                         )
                     )
 
+            media_source_secs: list[SectionNode]
             if not matched_refs and response_hits and (awarded or 0) > 0:
                 top_r = response_hits[0]
                 matched_refs.append(
@@ -2048,9 +2189,12 @@ async def score_single_criterion(
                         page_label=top_r.page_label,
                     )
                 )
-                collected_media_ids = _collect_media_round_robin(response_hits[:4], limit=12)
+                media_source_secs = response_hits[:4]
             else:
-                collected_media_ids = _collect_media_round_robin(matched_secs, limit=12)
+                media_source_secs = matched_secs
+            vision_sample_ids, collected_media_ids, total_media_cnt = select_vision_media_ids(
+                media_source_secs, max_images=5, pool_limit=12
+            )
             score_tier = str(res_json.get("score_tier") or "").strip()[:24]
             tender_ev = str(res_json.get("tender_evidence") or "").strip()[:240]
             resp_ev = str(res_json.get("response_evidence") or "").strip()[:320]
@@ -2069,12 +2213,9 @@ async def score_single_criterion(
                     page_label=response_hits[0].page_label,
                 )
             ] if response_hits else []
-            collected_media_ids = list(
-                dict.fromkeys(
-                    (response_hits[0].media_ids if response_hits else [])
-                    + [m for tb in (response_hits[0].tables if response_hits else []) for m in tb.media_ids]
-                )
-            )[:12]
+            vision_sample_ids, collected_media_ids, total_media_cnt = select_vision_media_ids(
+                response_hits[:1], max_images=5, pool_limit=12
+            )
             score_tier = "良好" if ratio >= 0.8 else ("待补充" if ratio > 0 else "缺项")
             tender_ev = tender_hits[0].breadcrumb if tender_hits else criterion.tender_source
             resp_ev = str(res_json.get("evidence_excerpt") or (response_hits[0].breadcrumb if response_hits else ""))[:240]
@@ -2105,7 +2246,9 @@ async def score_single_criterion(
         models_chain = [used_model]
         if criterion.requires_vision and (awarded or 0) > 0:
             if not collected_media_ids:
-                collected_media_ids = _collect_media_round_robin(response_hits[:4], limit=12)
+                vision_sample_ids, collected_media_ids, total_media_cnt = select_vision_media_ids(
+                    response_hits[:5], max_images=5, pool_limit=12
+                )
 
             if not collected_media_ids:
                 vision_note = "该评分项需图片证明，但未检测到内嵌扫描件，已下调得分。"
@@ -2113,17 +2256,22 @@ async def score_single_criterion(
                     awarded = round(min(awarded, criterion.max_score * 0.3), 1)
             elif LLM_GATEWAY.has_configured_key("vision_worker"):
                 jpeg_paths: list[Path] = []
-                for mid in collected_media_ids[:3]:
+                for mid in vision_sample_ids[:5]:
                     jp = await asyncio.to_thread(extract_media_jpeg, response_ast, mid, 1024, 78)
                     if jp and jp.exists():
                         jpeg_paths.append(jp)
                 if jpeg_paths:
                     try:
+                        sample_desc = (
+                            f"相关章节共含 {total_media_cnt} 张图，以下已附上全部 {len(jpeg_paths)} 张证明图片核验。"
+                            if len(jpeg_paths) >= total_media_cnt
+                            else f"相关章节共含 {total_media_cnt} 张图，以下按首/中/尾均匀抽样附 {len(jpeg_paths)} 张代表性证明图片核验。"
+                        )
                         v_prompt = (
                             f"【评分核验项】: {criterion.title}（满分 {criterion.max_score:g} 分）\n"
                             f"【评分细则】: {criterion.scoring_rules[:300]}\n"
                             f"【所在章节】: {' / '.join(m.breadcrumb for m in matched_refs[:2])}\n"
-                            f"附前 {len(jpeg_paths)} 张代表性证明图片核验。"
+                            f"{sample_desc}"
                         )
                         v_res, v_model, _ = await LLM_GATEWAY.chat_json(
                             project_id=project_id,
@@ -2132,7 +2280,7 @@ async def score_single_criterion(
                             user_prompt=v_prompt,
                             image_paths=jpeg_paths,
                             temperature=0.1,
-                            max_tokens=1024,
+                            max_tokens=2048,
                         )
                         vision_verified = True
                         vision_note = str(v_res.get("vision_note") or "").strip()[:120]
@@ -2176,6 +2324,7 @@ async def score_single_criterion(
     except Exception as exc:
         elapsed_sec = time.perf_counter() - t_start
         criterion.score_status = "failed"
+        criterion.awarded_score = None
         criterion.rationale = f"评分执行异常：{str(exc)[:160]}"
         criterion.duration_ms = int(elapsed_sec * 1000)
         EVENT_BUS.record_item_finished(project_id, elapsed_sec)
@@ -2190,48 +2339,78 @@ def _clamped(c: ScoringCriterionItem) -> float:
     return max(0.0, min(float(c.max_score), float(c.awarded_score or 0.0)))
 
 
+def _to_dec(val: float | int | Decimal) -> Decimal:
+    return val if isinstance(val, Decimal) else Decimal(str(val))
+
+
+def _rhu(val: float | int | Decimal, places: int = 1) -> float:
+    """Deterministic Decimal ROUND_HALF_UP helper to avoid Python banker's-rounding display drift."""
+    d = _to_dec(val)
+    q = Decimal("1") if places <= 0 else Decimal("1." + "0" * places)
+    return float(d.quantize(q, rounding=ROUND_HALF_UP))
+
+
 def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
     """Deterministically compute Technical score, Weighted Overall Dimension scores, and Final Score."""
     dim_summaries: list[ScoringDimensionSummary] = []
     estimated_dims: list[str] = []
 
-    final_score = 0.0
-    final_max_score = 0.0
-    evaluated_score = 0.0
-    evaluated_max_score = 0.0
+    final_score_dec = Decimal("0")
+    final_max_dec = Decimal("0")
+    evaluated_score_dec = Decimal("0")
+    evaluated_max_dec = Decimal("0")
+    failed_weighted_max_dec = Decimal("0")
 
-    tech_raw_scored = 0.0
-    tech_raw_max = 0.0
-    tech_weighted_scored = 0.0
-    tech_weighted_max = 0.0
+    tech_raw_scored_dec = Decimal("0")
+    tech_raw_max_dec = Decimal("0")
+    tech_weighted_scored_dec = Decimal("0")
+    tech_weighted_max_dec = Decimal("0")
 
     enabled_criteria = [c for c in plan.criteria if c.enabled]
     total_criteria = len(enabled_criteria)
     scored_criteria = sum(
         1 for c in enabled_criteria if c.score_status in ("scored", "estimated", "not_evaluable")
     )
+    failed_criteria = sum(1 for c in enabled_criteria if c.score_status == "failed")
 
     for dim in plan.overall_dimensions:
         children = [c for c in enabled_criteria if c.dimension_id == dim.dim_id]
-        raw_max = round(sum(c.max_score for c in children), 2) if children else dim.raw_max_score
-        if raw_max <= 0:
-            raw_max = max(0.0, dim.raw_max_score)
+        raw_max_dec = (
+            sum((_to_dec(c.max_score) for c in children), Decimal("0"))
+            if children
+            else _to_dec(dim.raw_max_score)
+        )
+        if raw_max_dec <= 0:
+            raw_max_dec = max(Decimal("0"), _to_dec(dim.raw_max_score))
 
-        scored_children = [c for c in children if c.awarded_score is not None and c.score_status in ("scored", "estimated")]
-        only_strict_scored = [c for c in children if c.awarded_score is not None and c.score_status == "scored"]
+        scored_children = [
+            c for c in children if c.awarded_score is not None and c.score_status in ("scored", "estimated")
+        ]
+        only_strict_scored = [
+            c for c in children if c.awarded_score is not None and c.score_status == "scored"
+        ]
+        failed_children = [c for c in children if c.score_status == "failed"]
         has_estimated = any(c.score_status == "estimated" and c.awarded_score is not None for c in children)
         all_not_eval = bool(children) and all(
             c.score_status == "not_evaluable" or (c.score_status == "estimated" and c.awarded_score is None)
             for c in children
         )
 
-        raw_scored = round(sum(_clamped(c) for c in scored_children), 2)
-        if raw_max > 0:
-            raw_scored = min(raw_max, raw_scored)
+        raw_scored_dec = sum((_to_dec(_clamped(c)) for c in scored_children), Decimal("0"))
+        if raw_max_dec > 0 and raw_scored_dec > raw_max_dec:
+            raw_scored_dec = raw_max_dec
 
-        w_max = dim.weighted_max_score if dim.weighted_max_score > 0 else round(raw_max * dim.weight, 2)
-        w_score = round((raw_scored / raw_max) * w_max, 2) if raw_max > 0 else 0.0
-        rate_pct = round((raw_scored / raw_max) * 100.0, 1) if raw_max > 0 else 0.0
+        w_max_dec = (
+            _to_dec(dim.weighted_max_score)
+            if dim.weighted_max_score > 0
+            else (raw_max_dec * _to_dec(dim.weight))
+        )
+        w_score_dec = (raw_scored_dec / raw_max_dec) * w_max_dec if raw_max_dec > 0 else Decimal("0")
+        rate_pct = (
+            _rhu((raw_scored_dec / raw_max_dec) * Decimal("100"), 1)
+            if raw_max_dec > 0
+            else 0.0
+        )
 
         dim_status: Literal["scored", "estimated", "partial", "not_evaluable"]
         dim_note = ""
@@ -2244,6 +2423,11 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
             dim_status = "not_evaluable"
             dim_note = "待现场/开标评定"
             estimated_dims.append(dim.name)
+        elif failed_children:
+            dim_status = "partial"
+            dim_note = f"已评 {len(scored_children)}/{len(children)} 项（{len(failed_children)} 项评分异常）"
+            if has_estimated:
+                estimated_dims.append(dim.name)
         elif has_estimated:
             dim_status = "estimated"
             dim_note = "含基准模拟估算"
@@ -2259,11 +2443,11 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
                 dim_id=dim.dim_id,
                 name=dim.name,
                 dim_type=dim.dim_type,
-                raw_scored=raw_scored,
-                raw_max_score=raw_max,
+                raw_scored=_rhu(raw_scored_dec, 2),
+                raw_max_score=_rhu(raw_max_dec, 2),
                 weight=dim.weight,
-                weighted_score=w_score,
-                weighted_max_score=w_max,
+                weighted_score=_rhu(w_score_dec, 1),
+                weighted_max_score=_rhu(w_max_dec, 2),
                 score_rate_pct=rate_pct,
                 status=dim_status,
                 item_count=len(children),
@@ -2272,47 +2456,76 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
             )
         )
 
-        final_max_score += w_max
-        final_score += w_score
+        final_max_dec += w_max_dec
+        final_score_dec += w_score_dec
 
         if dim.dim_type == "technical" or dim.linked_table == "technical":
-            tech_raw_scored += raw_scored
-            tech_raw_max += raw_max
-            tech_weighted_scored += w_score
-            tech_weighted_max += w_max
+            tech_raw_scored_dec += raw_scored_dec
+            tech_raw_max_dec += raw_max_dec
+            tech_weighted_scored_dec += w_score_dec
+            tech_weighted_max_dec += w_max_dec
 
-        # Strictly evaluated subtotal (excluding estimated / not_evaluable items)
-        strict_raw_max = sum(c.max_score for c in only_strict_scored)
-        strict_raw_scored = sum(_clamped(c) for c in only_strict_scored)
-        if raw_max > 0 and strict_raw_max > 0:
-            evaluated_max_score += (strict_raw_max / raw_max) * w_max
-            evaluated_score += (strict_raw_scored / raw_max) * w_max
+        # Strictly evaluated subtotal (excluding estimated / not_evaluable / failed items)
+        strict_raw_max_dec = sum((_to_dec(c.max_score) for c in only_strict_scored), Decimal("0"))
+        strict_raw_scored_dec = sum((_to_dec(_clamped(c)) for c in only_strict_scored), Decimal("0"))
+        if raw_max_dec > 0 and strict_raw_max_dec > 0:
+            evaluated_max_dec += (strict_raw_max_dec / raw_max_dec) * w_max_dec
+            evaluated_score_dec += (strict_raw_scored_dec / raw_max_dec) * w_max_dec
 
-    final_score = round(final_score, 1)
-    final_max_score = round(final_max_score or plan.total_max_score or 100.0, 1)
-    final_rate = round((final_score / final_max_score) * 100.0, 1) if final_max_score > 0 else 0.0
+        # Weighted max points lost to API/execution failures (not bid quality)
+        failed_raw_max_dec = sum((_to_dec(c.max_score) for c in failed_children), Decimal("0"))
+        if raw_max_dec > 0 and failed_raw_max_dec > 0:
+            failed_weighted_max_dec += (failed_raw_max_dec / raw_max_dec) * w_max_dec
 
-    # Grade classification based on final rate (or evaluated rate when external portion is not_evaluable/partial)
-    grade_basis = final_rate
-    if evaluated_max_score > 0 and any(ds.status in ("not_evaluable", "partial") for ds in dim_summaries):
-        grade_basis = round((evaluated_score / evaluated_max_score) * 100.0, 1)
+    final_score = _rhu(final_score_dec, 1)
+    effective_final_max_dec = final_max_dec if final_max_dec > 0 else _to_dec(plan.total_max_score or 100.0)
+    final_max_score = _rhu(effective_final_max_dec, 1)
+    final_rate = (
+        _rhu((final_score_dec / effective_final_max_dec) * Decimal("100"), 1)
+        if effective_final_max_dec > 0
+        else 0.0
+    )
+    evaluated_rate_pct = (
+        _rhu((evaluated_score_dec / evaluated_max_dec) * Decimal("100"), 1)
+        if evaluated_max_dec > 0
+        else 0.0
+    )
+    is_complete = failed_criteria == 0
 
-    if grade_basis >= 85.0:
-        grade_label = "优秀"
-    elif grade_basis >= 75.0:
-        grade_label = "良好"
-    elif grade_basis >= 60.0:
-        grade_label = "中等"
+    if not is_complete:
+        if evaluated_max_dec > 0:
+            if evaluated_rate_pct >= 85.0:
+                grade_label = "评分不完整（已评优秀）"
+            elif evaluated_rate_pct >= 75.0:
+                grade_label = "评分不完整（已评良好）"
+            elif evaluated_rate_pct >= 60.0:
+                grade_label = "评分不完整（已评一般）"
+            else:
+                grade_label = "评分不完整（已评偏低）"
+        else:
+            grade_label = "评分不完整"
     else:
-        grade_label = "偏低"
+        # Grade classification based on final rate (or evaluated rate when external portion is not_evaluable/partial)
+        grade_basis = final_rate
+        if evaluated_max_dec > 0 and any(ds.status in ("not_evaluable", "partial") for ds in dim_summaries):
+            grade_basis = evaluated_rate_pct
 
-    # Identify top deduction items sorted by absolute point loss
+        if grade_basis >= 85.0:
+            grade_label = "优秀"
+        elif grade_basis >= 75.0:
+            grade_label = "良好"
+        elif grade_basis >= 60.0:
+            grade_label = "中等"
+        else:
+            grade_label = "偏低"
+
+    # Identify top deduction items sorted by absolute point loss (never blame execution-failed items!)
     deductions: list[tuple[float, str]] = []
     for c in enabled_criteria:
-        if c.awarded_score is None or c.score_status == "not_evaluable":
+        if c.awarded_score is None or c.score_status in ("not_evaluable", "failed"):
             continue
         awarded_c = _clamped(c)
-        loss = round(c.max_score - awarded_c, 1)
+        loss = _rhu(_to_dec(c.max_score) - _to_dec(awarded_c), 1)
         if loss >= 0.5:
             deductions.append(
                 (
@@ -2331,15 +2544,19 @@ def aggregate_scoring_summary(plan: ScoringPlan) -> ScoringSummary:
         final_max_score=final_max_score,
         final_rate_pct=final_rate,
         grade_label=grade_label,
-        technical_score=round(tech_raw_scored, 1),
-        technical_max_score=round(tech_raw_max, 1),
-        technical_weighted_score=round(tech_weighted_scored, 1),
-        technical_weighted_max=round(tech_weighted_max, 1),
-        evaluated_score=round(evaluated_score, 1),
-        evaluated_max_score=round(evaluated_max_score, 1),
+        technical_score=_rhu(tech_raw_scored_dec, 1),
+        technical_max_score=_rhu(tech_raw_max_dec, 1),
+        technical_weighted_score=_rhu(tech_weighted_scored_dec, 1),
+        technical_weighted_max=_rhu(tech_weighted_max_dec, 1),
+        evaluated_score=_rhu(evaluated_score_dec, 1),
+        evaluated_max_score=_rhu(evaluated_max_dec, 1),
+        evaluated_rate_pct=evaluated_rate_pct,
         dimension_summaries=dim_summaries,
         estimated_dimensions=list(dict.fromkeys(estimated_dims)),
         top_deductions=[text for _, text in deductions[:6]],
         total_criteria=total_criteria,
         scored_criteria=scored_criteria,
+        failed_criteria=failed_criteria,
+        failed_weighted_max=_rhu(failed_weighted_max_dec, 1),
+        is_complete=is_complete,
     )

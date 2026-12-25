@@ -391,7 +391,7 @@ class LLMGateway:
         # Build OpenAI messages (multimodal if image_paths provided)
         if image_paths:
             content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
-            for img_path in image_paths[:4]:
+            for img_path in image_paths[:6]:
                 if img_path and img_path.exists():
                     b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
                     content_parts.append(
@@ -430,14 +430,17 @@ class LLMGateway:
                     timeout=call_timeout,
                     max_retries=0,
                 )
-                for attempt in range(max_attempts):
+                current_max_tokens = max_tokens
+                length_escalated = False
+                attempt = 0
+                while attempt < max_attempts:
                     raw_content = ""
                     try:
                         caps = self._model_caps.get(model_id, {})
-                        eff_max_tokens = max_tokens
+                        eff_max_tokens = current_max_tokens
                         cap_max_out = caps.get("max_output_tokens")
                         if isinstance(cap_max_out, int) and cap_max_out > 0:
-                            eff_max_tokens = min(max_tokens, cap_max_out)
+                            eff_max_tokens = min(current_max_tokens, cap_max_out)
 
                         kwargs: dict[str, Any] = {
                             "model": model_id,
@@ -505,6 +508,7 @@ class LLMGateway:
                                     )
                                 ):
                                     kwargs["max_tokens"] = 8192 if kwargs["max_tokens"] > 8192 else 4096
+                                    model_cap_entry["max_output_tokens"] = kwargs["max_tokens"]
                                     continue
                                 # Generic 400 fallback: progressively strip optional kwargs before failing
                                 if "reasoning_effort" in kwargs:
@@ -617,7 +621,22 @@ class LLMGateway:
                         await EVENT_BUS.sync_and_broadcast_telemetry(project_id)
 
                         if finish_reason == "length":
+                            actual_max_sent = int(kwargs.get("max_tokens", eff_max_tokens))
+                            cap_lim = self._model_caps.get(model_id, {}).get("max_output_tokens")
+                            next_max = min(8192, actual_max_sent * 2)
+                            if isinstance(cap_lim, int) and cap_lim > 0:
+                                next_max = min(next_max, cap_lim)
+                            can_escalate_length = (
+                                not length_escalated
+                                and actual_max_sent <= 4096
+                                and next_max > actual_max_sent
+                            )
+
                             if not raw_content.strip():
+                                if can_escalate_length:
+                                    length_escalated = True
+                                    current_max_tokens = next_max
+                                    continue
                                 raise NonRetryableLLMError(
                                     f"模型输出达到上限被截断（{model_id} 思考消耗 {reasoning_tok or c_tok} tokens，正文输出 0 字符）"
                                 )
@@ -643,6 +662,10 @@ class LLMGateway:
                                     or len(salvaged) >= 2
                                 )
                                 if not is_usable or salvaged is None:
+                                    if can_escalate_length:
+                                        length_escalated = True
+                                        current_max_tokens = next_max
+                                        continue
                                     raise NonRetryableLLMError(
                                         f"模型输出达到上限被截断（{model_id} 思考消耗 {reasoning_tok or c_tok} tokens，正文输出 {len(raw_content.strip())} 字符未闭合）"
                                     )
@@ -688,6 +711,7 @@ class LLMGateway:
                             ]
                         if attempt < max_attempts - 1:
                             await asyncio.sleep(min(self._RETRY_DELAYS[attempt], 1.2))
+                        attempt += 1
                     except Exception as exc:
                         last_err = exc
                         if attempt < max_attempts - 1:
@@ -698,6 +722,7 @@ class LLMGateway:
                             elif not isinstance(exc, (APIConnectionError, InternalServerError)):
                                 delay = min(delay, 1.2)
                             await asyncio.sleep(delay)
+                        attempt += 1
                 raise last_err or RuntimeError("LLM 调用失败")
             finally:
                 if client is not None:
