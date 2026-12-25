@@ -2,7 +2,7 @@
 
 > **文档定位**：本文件为项目的**权威工程交接基准（Single Source of Truth）**。依据项目维护铁律，**每次阶段性开发或优化执行完毕后，必须通过全部自动化测试、同步更新本交接文档的架构说明与第八章《里程碑交接台账》，并提交同步至 GitHub 远端仓库。**
 
-- **当前版本**：`v0.8.0`
+- **当前版本**：`v0.9.0`
 - **主干分支**：`main`
 - **远端仓库**：`https://github.com/artxom/BidCheck.git`
 - **技术栈**：Python 3.11+ / FastAPI / SQLite (WAL) / lxml / PyMuPDF / AsyncOpenAI + React 19 / TypeScript / Vite 6 / Tailwind CSS v4 + PyInstaller (`--onedir`) + Inno Setup 6 (`BidGuard-v<ver>-Setup-x64.exe`) & GitHub Actions Windows CI
@@ -229,8 +229,8 @@ cd frontend && npm run dev
 
 每当需要发布新版本（生成带版本号的 `BidGuard-v<ver>-Setup-x64.exe` 安装包与 `BidGuard-v<ver>-Windows-x64.zip` 便携包）时，只需在 `main` 分支创建并推送语义化版本标签：
 ```bash
-git tag -a v0.8.0 -m "Release v0.8.0"
-git push origin v0.8.0
+git tag -a v0.9.0 -m "Release v0.9.0"
+git push origin v0.9.0
 ```
 或在 GitHub 仓库主页 **Releases -> Draft a new release** 直接创建标签并点击 **Publish release**，GitHub Actions 将在约 3–5 分钟内自动将带版本号的安装包、便携包与 `.sha256` 校验文件上传至该 Release。
 
@@ -262,6 +262,19 @@ git log --oneline -n 5
 ---
 
 ## 八、里程碑交接台账（Milestone Handover Log）
+
+### Milestone 9.0 — `v0.9.0` 版本升级与 GitHub Actions Windows 独立安装包发布（2026-12-25）
+- **阶段目标**：将 Milestone 8.5（全链路解析/检索、LLM 防幻觉核查与评分/模板/导出准确度重构）与 Milestone 8.6（实战报告执行修复、3 级 WebP 70% 报告瘦身与报告阅读/整改 UX 全面重构）正式打包发版为 `v0.9.0`，通过 GitHub Actions `windows-latest` 流水线自动构建并发布带版本号 Windows 独立安装包与绿色便携包。
+- **核心变更内容**：
+  - 统一将 `APP_VERSION` 与打包配置版本升至 `0.9.0`（`backend/config.py`、`pyproject.toml`、`packaging/bidguard.iss`、`scripts/build_windows.ps1`、`.github/workflows/release.yml`、`README.md`、`docs/HANDOVER.md`）；
+  - 推送 `v0.9.0` 标签触发 `.github/workflows/release.yml` 完成前端构建、91/91 `pytest` 门禁、PyInstaller 打包、`BidGuard.exe --self-test` 冒烟、Inno Setup 编译并发布 `BidGuard-v0.9.0-Setup-x64.exe` 与 `BidGuard-v0.9.0-Windows-x64.zip`（含 `.sha256`）至 GitHub Release。
+- **涉及主要文件**：
+  - `backend/config.py`、`pyproject.toml`、`packaging/bidguard.iss`、`scripts/build_windows.ps1`、`.github/workflows/release.yml`、`README.md`、`docs/HANDOVER.md`
+- **验证记录**：
+  - `(cd frontend && npm run build)` 零错误通过，`.venv/bin/pytest -v` **91/91** 通过
+  - GitHub Actions `Release Windows App`（`v0.9.0`）全绿通过并生成 Release 制品
+
+---
 
 ### Milestone 8.6 — `v0.8.0` 实战报告全维度诊断修复与离线/在线报告阅读体验重构（2026-12-25）
 - **阶段目标**：基于真实 453 页银行竞争性磋商响应文件生成的 19.44 MB 离线 HTML 核查报告做端到端取证审计，根治全部线上执行缺陷（可编辑 `.docx` 未盖章红线风暴、推理模型评分截断崩溃、多标段招标评分表漏提降级行业惯例、`58.9/100 良好` 评分矛盾、4 图视觉截断、多实体/兄弟节检索饥饿、致命红线重复计分、19 MB 报告体积膨胀），并从标书审核与整改工作流视角彻底重构报告与原文交互体验。

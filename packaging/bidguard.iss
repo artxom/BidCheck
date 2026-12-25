@@ -2,7 +2,7 @@
 ; Per-user install (no Administrator / UAC required), preserves user data in %LOCALAPPDATA%\BidGuard\data.
 
 #ifndef AppVersion
-  #define AppVersion "0.8.0"
+  #define AppVersion "0.9.0"
 #endif
 
 #define AppName "标书智检"

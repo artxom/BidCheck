@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '可选：创建或更新指定版本的 GitHub Release（如 v0.8.0）'
+        description: '可选：创建或更新指定版本的 GitHub Release（如 v0.9.0）'
         type: string
         required: false
         default: ''

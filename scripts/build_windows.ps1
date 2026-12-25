@@ -14,7 +14,7 @@ $ReleaseDir = Join-Path $Root "release"
 # Read APP_VERSION from backend/config.py so all artifacts stay in sync
 $ConfigPy = Get-Content (Join-Path $Root "backend\config.py") -Raw -Encoding UTF8
 $VersionMatch = [regex]::Match($ConfigPy, 'APP_VERSION\s*:\s*str\s*=\s*"([^"]+)"')
-$AppVersion = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "0.8.0" }
+$AppVersion = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "0.9.0" }
 $ZipName = "BidGuard-v$AppVersion-Windows-x64.zip"
 $InstallerName = "BidGuard-v$AppVersion-Setup-x64.exe"
 $ZipPath = Join-Path $ReleaseDir $ZipName
